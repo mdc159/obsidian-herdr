@@ -263,8 +263,7 @@ function statusSocket(): string {
       throw new Error("HC_SESSION is not a valid core session name");
     }
   }
-  const windowsState = process.env.LOCALAPPDATA ?? path.join(process.env.USERPROFILE ?? "C:\\", "AppData", "Local");
-  const stateHome = process.env.XDG_STATE_HOME || (WIN ? windowsState : path.join(os.homedir(), ".local", "state"));
+  const stateHome = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
   const state = path.join(stateHome, "herdr-core", session);
   // The core writes its actual endpoint here, including one from config.toml.
   // A stale lock file is harmless: the handshake must still reach a live core.
@@ -274,13 +273,24 @@ function statusSocket(): string {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("Could not read HC endpoint metadata");
   }
-  if (WIN) {
-    const user = (process.env.USERNAME ?? "").replace(/[^A-Za-z0-9]/g, "");
-    return `\\\\.\\pipe\\herdr-core-${user}-${session}.sock`;
-  }
   const userRun = `/run/user/${process.getuid?.()}`;
   const runtime = process.env.XDG_RUNTIME_DIR || (fs.statSync(userRun, { throwIfNoEntry: false })?.isDirectory() ? userRun : null);
   return path.join(runtime ? path.join(runtime, "herdr-core") : state, `${session}.sock`);
+}
+
+function windowsCoreAbsent(stderr: string): boolean {
+  let response: unknown;
+  try {
+    response = JSON.parse(stderr);
+  } catch {
+    return false;
+  }
+  if (!response || typeof response !== "object" || !("error" in response)) return false;
+  const error = response.error;
+  // Win32 ERROR_FILE_NOT_FOUND means the pipe does not exist, not that access was denied.
+  return Boolean(error && typeof error === "object" &&
+    "kind" in error && error.kind === "unavailable" &&
+    "message" in error && typeof error.message === "string" && /\(os error 2\)$/.test(error.message));
 }
 
 export class HcClient {
@@ -386,17 +396,42 @@ export class HcClient {
     return result.text;
   }
 
-  private cli(args: string[], timeout: number, signal = this.connection.signal): Promise<string> {
+  private cli(
+    args: string[], timeout: number, signal = this.connection.signal,
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     const binary = this.requireBinary();
     return new Promise((resolve, reject) => {
       execFile(binary, args, { env: { ...process.env, ...this.env() }, timeout, signal, windowsHide: true },
-        (error, stdout) => error ? reject(signal.aborted ? abortError() : new Error(`HC ${args[0]} failed`)) : resolve(stdout));
+        (error, stdout, stderr) => {
+          if (signal.aborted) {
+            reject(abortError());
+          } else if (error && typeof error.code !== "number") {
+            reject(new Error(`HC ${args[0]} failed`));
+          } else {
+            resolve({ exitCode: Number(error?.code ?? 0), stdout, stderr });
+          }
+        });
     });
   }
 
   async status(): Promise<{ version: string; generation: number; socketPath: string | null; running: boolean }> {
     this.requireBinary();
     const signal = this.connection.signal;
+    if (WIN) {
+      // Windows locks the endpoint metadata exclusively. The native CLI resolves
+      // configured named pipes itself, and `server status` never starts a core here.
+      const { exitCode, stdout, stderr } = await this.cli(["server", "status", "--json"], STATUS_TIMEOUT_MS, signal);
+      const socketPath = this.env().HC_SOCKET ?? null;
+      if (exitCode === 0) {
+        const status: unknown = JSON.parse(stdout);
+        if (!status || typeof status !== "object" || !("version" in status) || typeof status.version !== "string") {
+          throw new Error("HC returned an invalid server status");
+        }
+        return { version: status.version, generation: GENERATION, socketPath, running: true };
+      }
+      if (!windowsCoreAbsent(stderr)) throw new Error("Could not reach the Windows HC core. Check `hc server status`.");
+      return this.stoppedStatus(socketPath, signal);
+    }
     const socketPath = this.env().HC_SOCKET || statusSocket();
     const socket = createConnection(socketPath);
     let socketError: NodeJS.ErrnoException | undefined;
@@ -415,15 +450,20 @@ export class HcClient {
     } finally {
       socket.destroy();
     }
-    const output = await this.cli(["--version"], STATUS_TIMEOUT_MS, signal);
-    const version = HC_VERSION.exec(output.trim())?.[1];
+    return this.stoppedStatus(socketPath, signal);
+  }
+
+  private async stoppedStatus(socketPath: string | null, signal: AbortSignal) {
+    const { exitCode, stdout } = await this.cli(["--version"], STATUS_TIMEOUT_MS, signal);
+    const version = exitCode === 0 ? HC_VERSION.exec(stdout.trim())?.[1] : undefined;
     if (!version) throw new Error("The configured executable is not the native HC CLI");
     return { version, generation: GENERATION, socketPath, running: false };
   }
 
   async start(): Promise<void> {
     // On Windows non-interactive client commands can require explicit start.
-    await this.cli(["server", "start", "--json"], RPC_TIMEOUT_MS);
+    const { exitCode } = await this.cli(["server", "start", "--json"], RPC_TIMEOUT_MS);
+    if (exitCode !== 0) throw new Error("HC server start failed");
   }
 
   attach(id: string): { command: string; args: string[]; env: Record<string, string> } {
