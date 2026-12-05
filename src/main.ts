@@ -29,9 +29,9 @@ import {
 import { HerdrSettingTab, type HerdrSettingsHost } from "./ui/settings-tab";
 import {
   HerdrTerminalView,
-  VIEW_TYPE_HERDR_TERMINAL,
   type HerdrTerminalViewState,
 } from "./ui/terminal-view";
+import { VIEW_TYPE_HERDR_TERMINAL } from "./ui/view-types";
 
 export default class HerdrPlugin extends Plugin implements HerdrSettingsHost {
   settings: HerdrPluginSettings = migrateSettings(null);

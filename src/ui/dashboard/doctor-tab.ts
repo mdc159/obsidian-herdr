@@ -1,14 +1,50 @@
+import { hostname } from "node:os";
 import { Notice } from "obsidian";
 import type { CoordinatorState } from "../../services/herdr-coordinator";
+import type { HerdrTerminalView } from "../terminal-view";
+import { VIEW_TYPE_HERDR_TERMINAL } from "../view-types";
 import { DOCTOR_CLI_RUNTIMES, addKvRow, type DashboardTabHost } from "./types";
 
 const SPAWNABLE_RUNTIMES = new Set<string>(DOCTOR_CLI_RUNTIMES);
+
+function renderHcDoctor(host: DashboardTabHost, parent: HTMLElement, state: CoordinatorState): void {
+  const section = parent.createDiv({ cls: "herdr-mc-section herdr-mc-halftone-card" });
+  section.createDiv({ cls: "herdr-mc-section-title", text: "Local herdr-core" });
+  const kv = section.createDiv({ cls: "herdr-mc-kv" });
+  addKvRow(kv, "Machine", hostname());
+  addKvRow(kv, "Core status", state.serverRunning ? "Online" : "Offline");
+  addKvRow(kv, "Socket", state.socketPath || "Not reported by hc");
+  addKvRow(kv, "hc binary", state.binaryPath || "Not detected");
+  addKvRow(kv, "Version", state.statusPayload?.client?.version || "Not reported by hc");
+
+  const addresses = new Set<string>();
+  for (const leaf of host.app.workspace.getLeavesOfType(VIEW_TYPE_HERDR_TERMINAL)) {
+    // Deferred leaves have a view but no live terminal attachment.
+    const view = leaf.view as Partial<Pick<HerdrTerminalView, "getAttachedHcAddress">>;
+    const address = view.getAttachedHcAddress?.();
+    if (address) addresses.add(address);
+  }
+  addKvRow(kv, "Attached in Obsidian", addresses.size
+    ? [...addresses].join(", ")
+    : "No hc terminal is attached in this vault.");
+  if (state.lastError) addKvRow(kv, "Last error", state.lastError);
+
+  section.createDiv({
+    cls: "herdr-mc-hint",
+    text: `The Agents tab lists live local terminals tagged for ${host.app.vault.getName()} or started in this vault without a vault tag. It excludes remote terminals and does not follow the active Herdr desktop tab.`,
+  });
+}
 
 export function renderDoctorTab(
   host: DashboardTabHost,
   parent: HTMLElement,
   state: CoordinatorState
 ): void {
+  if (state.runtime === "hc") {
+    renderHcDoctor(host, parent, state);
+    return;
+  }
+
   if (state.protocolWarning) {
     const warn = parent.createDiv({
       cls: "herdr-mc-attention",

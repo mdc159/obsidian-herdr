@@ -27,8 +27,7 @@ import {
   buildObsidianXtermTheme,
   resolveTerminalFontFamily,
 } from "../terminal/theme-palette";
-
-export const VIEW_TYPE_HERDR_TERMINAL = "herdr-terminal-view";
+import { VIEW_TYPE_HERDR_TERMINAL } from "./view-types";
 
 const PTY_HIGH_WATERMARK_BYTES = 256 * 1024;
 const PTY_LOW_WATERMARK_BYTES = 64 * 1024;
@@ -59,6 +58,7 @@ export class HerdrTerminalView extends ItemView {
   private fitAddon: FitAddon | null = null;
   private searchAddon: SearchAddon | null = null;
   private pty: PtySession | null = null;
+  private attachedHcAddress: string | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private fitTimer: number | null = null;
   private pendingInitTimer: number | null = null;
@@ -104,6 +104,11 @@ export class HerdrTerminalView extends ItemView {
 
   getIcon(): string {
     return "terminal";
+  }
+
+  /** Resolved target of this view's live `hc attach` process, not its requested profile. */
+  getAttachedHcAddress(): string | null {
+    return this.pty?.isRunning() ? this.attachedHcAddress : null;
   }
 
   getState(): Record<string, unknown> {
@@ -223,10 +228,7 @@ export class HerdrTerminalView extends ItemView {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
-    if (this.pty) {
-      this.pty.dispose();
-      this.pty = null;
-    }
+    this.disposePty();
     if (this.searchAddon) {
       this.searchAddon.dispose();
       this.searchAddon = null;
@@ -487,11 +489,16 @@ export class HerdrTerminalView extends ItemView {
     this.scheduleFit();
   }
 
+  private disposePty(): void {
+    this.attachedHcAddress = null;
+    this.pty?.dispose();
+    this.pty = null;
+  }
+
   private async startPtyForSelectedProfile(): Promise<void> {
     const launchId = ++this.ptyLaunchSeq;
     this.startingPty = true;
-    this.pty?.dispose();
-    this.pty = null;
+    this.disposePty();
     this.exitBannerEl?.addClass("herdr-is-hidden");
 
     try {
@@ -607,6 +614,8 @@ export class HerdrTerminalView extends ItemView {
           });
         },
         onExit: (code, signal) => {
+          if (launchId !== this.ptyLaunchSeq) return;
+          this.attachedHcAddress = null;
           this.currentProgramState = "idle";
           this.currentProgramMessage = undefined;
           this.updateStatusBadge("idle", undefined, "exited");
@@ -618,6 +627,7 @@ export class HerdrTerminalView extends ItemView {
       });
 
       this.pty = session;
+      this.attachedHcAddress = nativeSpec?.hcAddress ?? null;
 
       if (this.pendingWrites.length > 0 && session.isRunning()) {
         const queued = this.pendingWrites.splice(0, this.pendingWrites.length);

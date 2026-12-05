@@ -59,7 +59,9 @@ Install herdr-core from the [official instructions](https://github.com/herdrdev/
 
 Mission Control lists terminals for this vault folder and its configured **Vault session name**. Use **Spawn agent** or **Open terminal**, then attach to running terminals from Mission Control. You can send prompts or note context to agents and use the Vault Control Bridge as usual. **Stop vault terminals** stops only terminals that Mission Control started in that scope; it leaves the shared core and unrelated terminals running.
 
-Pane layouts, Git worktree workspaces, remote Herdr profiles, the legacy Doctor tab, native Herdr plugin linking and running commands from note code blocks require legacy Herdr.
+The header reads **Local · \<vault name\>** because Mission Control follows this vault, not the active tab in the Herdr desktop app. Open **Doctor** to see the local machine, the core connection, and which terminal addresses are attached in Obsidian. A terminal can be running without being attached.
+
+Pane layouts, Git worktree workspaces, remote Herdr profiles, native Herdr plugin linking and running commands from note code blocks require legacy Herdr.
 
 ## First run
 

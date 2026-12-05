@@ -54,6 +54,8 @@ type TerminalLaunch = {
   env: Record<string, string>;
 };
 
+export type HcTerminalLaunch = TerminalLaunch & { hcAddress: string };
+
 function hcAgentStatus(terminal: HcTerminal): AgentStatus {
   const status = terminal.status?.state;
   return status === "idle" || status === "working" || status === "blocked" || status === "done"
@@ -1599,7 +1601,7 @@ export class HerdrCoordinator {
   async resolveHcTerminalForProfile(
     profile: TerminalProfile,
     cwdOverride?: string
-  ): Promise<TerminalLaunch | null> {
+  ): Promise<HcTerminalLaunch | null> {
     if (!this.isHcRuntime() || profile.kind === "shell") return null;
     if (profile.kind === "herdr-remote") {
       throw new Error("Legacy remote terminal profiles cannot be opened with Herdr Core.");
@@ -1612,7 +1614,7 @@ export class HerdrCoordinator {
     const target = profile.agentTarget?.trim();
     if (target) {
       const terminal = await this.resolveHcTarget(target);
-      return { ...this.hc.attach(terminal.address), cwd: root };
+      return { ...this.hc.attach(terminal.address), cwd: root, hcAddress: terminal.address };
     }
 
     const cwd = this.resolveProfileCwd(profile, cwdOverride);
@@ -1625,7 +1627,7 @@ export class HerdrCoordinator {
     }
     const terminal = await start;
     if (this.disposed || this.sessionBinding() !== binding) throw new Error("The Herdr Core runtime changed.");
-    return { ...this.hc.attach(terminal.address), cwd };
+    return { ...this.hc.attach(terminal.address), cwd, hcAddress: terminal.address };
   }
 
   private async findOrStartHcShell(

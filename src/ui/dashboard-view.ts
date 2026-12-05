@@ -314,9 +314,6 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
 
       const state = this.coordinator.getState();
       const scope = `${state.runtime}:${state.activeSessionName}`;
-      if (state.runtime === "hc" && this.activeTab === "doctor") {
-        this.activeTab = "agents";
-      }
       const scopeChanged = Boolean(this.renderedScope && this.renderedScope !== scope);
       if (scopeChanged) {
         this.clearLiveTail();
@@ -805,14 +802,17 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
     const version =
       state.snapshot?.version || state.statusPayload?.client?.version || "not detected";
     const hc = state.runtime === "hc";
-    const tooltip = `Session: ${state.activeSessionName} | ${hc ? "herdr-core" : "Herdr"} ${version}`;
+    const localScope = hc ? `Local · ${this.app.vault.getName()}` : "";
+    const tooltip = hc
+      ? `${localScope} | herdr-core ${version}`
+      : `Session: ${state.activeSessionName} | Herdr ${version}`;
 
     line.empty();
     line.setAttr("title", tooltip);
 
     const dotState = !state.serverRunning
       ? "is-offline"
-      : blocked > 0 || Boolean(state.protocolWarning)
+      : blocked > 0 || (!hc && Boolean(state.protocolWarning))
         ? "is-warn"
         : "is-live";
     line.createSpan({
@@ -821,7 +821,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
     });
 
     const parts: string[] = [state.serverRunning ? "Live" : "Offline"];
-    if (hc) parts.unshift(`herdr-core · ${state.activeSessionName}`);
+    if (hc) parts.unshift(localScope);
     if (state.serverRunning) {
       const noun = agents.length === 1 ? "agent" : "agents";
       const breakdown: string[] = [];
@@ -910,9 +910,9 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
     const agents = state.serverRunning ? (state.snapshot?.agents ?? []) : [];
     const hasBlocked = agents.some((a) => a.agent_status === "blocked");
     const hasWorking = agents.some((a) => a.agent_status === "working");
-    const hasDoctorWarn = Boolean(
-      state.protocolWarning || state.statusPayload?.server?.restart_needed
-    );
+    const hasDoctorWarn = state.runtime === "hc"
+      ? !state.serverRunning
+      : Boolean(state.protocolWarning || state.statusPayload?.server?.restart_needed);
 
     const tabs: Array<{ id: DashboardTabId; label: string; dotClass?: string }> = [
       {
@@ -934,7 +934,6 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
 
     const buttons: HTMLButtonElement[] = [];
     for (const item of tabs) {
-      if (item.id === "doctor" && state.runtime === "hc") continue;
       const isActive = this.activeTab === item.id;
       const btn = nav.createEl("button", {
         text: item.label,

@@ -18,6 +18,7 @@ const TEST_FILES = [
   "tests/security-hardening.test.ts",
   "tests/phase2-3-regressions.test.ts",
   "tests/ui-views.test.ts",
+  "tests/terminal-view.test.ts",
   "tests/release-hardening.test.ts",
 ];
 

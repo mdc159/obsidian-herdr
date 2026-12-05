@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- With herdr-core, Mission Control identifies the local vault in its header. Doctor shows the machine, core connection and attached Obsidian terminals without changing the active Herdr desktop tab.
+
 ## 0.3.2 (2026-11-23)
 
 Reliability fixes from a full code and live review. The aim: agents keep working, and when something fails they are told so instead of being left hanging.

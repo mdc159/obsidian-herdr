@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { hostname } from "node:os";
 import { describe, it } from "node:test";
 import type { App, WorkspaceLeaf } from "obsidian";
 import { migrateSettings, type TerminalProfile } from "../src/domain/types";
@@ -325,7 +326,7 @@ describe("UI Views & Phase 5/6 Interactive Halftone Mission Control", () => {
       vaultOps: { onAuditUpdated: () => () => undefined },
     } as unknown as HerdrCoordinator;
     const view = new HerdrDashboardView({
-      leaf: { app: {} } as WorkspaceLeaf,
+      leaf: { app: { vault: { getName: () => "Research" } } } as unknown as WorkspaceLeaf,
       coordinator: coord,
       getSettings: () => migrateSettings(null),
       updateSettings: async () => undefined,
@@ -336,7 +337,7 @@ describe("UI Views & Phase 5/6 Interactive Halftone Mission Control", () => {
     const root = view.contentEl as unknown as FakeDomNode;
     assert.deepEqual(
       findAllNodes(root, (n) => n.classList.contains("herdr-mc-tab")).map((n) => n.textContent),
-      ["Agents", "Vault"]
+      ["Agents", "Vault", "Doctor"]
     );
     assert.equal(findAllNodes(root, (n) => n.classList.contains("herdr-mc-layoutmap-pane")).length, 0);
     findAllNodes(root, (n) => n.getAttr("aria-label") === "Attach Vault shell in terminal")[0].click();
@@ -360,6 +361,66 @@ describe("UI Views & Phase 5/6 Interactive Halftone Mission Control", () => {
     await Promise.resolve();
     assert.equal(stopped, 1);
     await view.onClose();
+  });
+
+  it("reports the local vault scope and actual Obsidian attachments in hc Doctor", async () => {
+    const state = makeLiveState({ runtime: "hc", binaryPath: "/opt/hc", socketPath: "/run/hc/test.sock" });
+    let attached: string | null = "t61";
+    let refresh = () => {};
+    const view = new HerdrDashboardView({
+      leaf: {
+        app: {
+          vault: { getName: () => "Field Notes" },
+          workspace: {
+            getLeavesOfType: (type: string) => type === "herdr-terminal-view" ? [
+              { view: { getAttachedHcAddress: () => attached } },
+              { view: { getAttachedHcAddress: () => attached && "t72" } },
+              { view: { getAttachedHcAddress: () => attached } },
+              { view: {} },
+            ] : [],
+          },
+        },
+      } as unknown as WorkspaceLeaf,
+      coordinator: {
+        getState: () => state,
+        onChange: (cb: () => void) => { refresh = cb; return () => {}; },
+        vaultOps: { onAuditUpdated: () => () => {} },
+        refreshAll: async () => {},
+      } as unknown as HerdrCoordinator,
+      getSettings: () => migrateSettings(null),
+      updateSettings: async () => {},
+      openTerminalLeaf: async () => {},
+    });
+    // Opening a saved Doctor tab must not redirect to Agents in hc mode.
+    await view.setState({ activeTab: "doctor" }, { history: false });
+    await view.onOpen();
+    try {
+      const root = view.contentEl as unknown as FakeDomNode;
+      const status = findAllNodes(root, (n) => n.classList.contains("herdr-mc-status"))[0];
+      assert.ok(findAllNodes(status, (n) => n.textContent.startsWith("Local · Field Notes · Live")).length);
+      assert.ok(!status.getAttr("title")?.includes(state.activeSessionName));
+      const panel = () => findAllNodes(root, (n) => n.getAttr("id") === "herdr-mc-panel-doctor")[0];
+      const hasText = (text: string) => findAllNodes(panel(), (n) => n.textContent === text).length > 0;
+      for (const value of [hostname(), "/run/hc/test.sock", "Online", "t61, t72"]) {
+        assert.ok(hasText(value), `Expected hc Doctor to show ${value}`);
+      }
+      assert.ok(findAllNodes(panel(), (n) => n.textContent.includes("does not follow the active Herdr desktop tab")).length);
+      assert.ok(!hasText("Sessions") && !hasText("Detected runtimes") && !hasText("Attach"));
+      assert.equal(findAllNodes(panel(), (n) => n.getAttr("role") === "alert").length, 0);
+
+      // No leaf is attached, even though the coordinator still lists live panes.
+      attached = null;
+      refresh();
+      assert.ok(hasText("No hc terminal is attached in this vault."));
+      assert.ok(!hasText("t61, t72"));
+      state.serverRunning = false;
+      state.socketPath = "";
+      state.lastError = "Core unavailable";
+      refresh();
+      assert.ok(hasText("Offline") && hasText("Not reported by hc") && hasText("Core unavailable"));
+    } finally {
+      await view.onClose();
+    }
   });
 
   it("does not offer a herdr-core shell as a note dispatch target or substitute another agent", async () => {
