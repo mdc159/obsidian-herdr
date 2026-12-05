@@ -2828,6 +2828,7 @@ describe("AgentCursorOverlay: Round 3 collaborator presence, honest state, and l
     const settings = migrateSettings({ uiTypingSpeed: "visible", allowUiInProtectedAreas: false });
     const tab = new HerdrSettingTab({} as App, {
       settings,
+      coordinator: { isHcRuntime: () => false },
       async saveAndApplySettings(patch: Partial<typeof settings>) {
         Object.assign(settings, patch);
         saved.push(patch as Record<string, unknown>);
@@ -2861,6 +2862,7 @@ describe("AgentCursorOverlay: Round 3 collaborator presence, honest state, and l
     const plugin = {
       manifest: { id: "herdr-obs", name: "Herdr Mission Control" },
       settings,
+      coordinator: { isHcRuntime: () => false },
       async saveAndApplySettings(patch: Partial<typeof settings>) {
         Object.assign(settings, patch);
       },

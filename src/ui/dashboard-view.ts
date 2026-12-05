@@ -20,10 +20,12 @@ import { renderDoctorTab } from "./dashboard/doctor-tab";
 import {
   DOCTOR_CLI_RUNTIMES,
   findExecutableInDirsAsync,
+  listNonAgentTerminals,
   normalizeTabId,
   resolveActiveTabForWorkspace,
   resolveActiveWorkspaceId,
   resolveAgentDisplayLabel,
+  resolveAgentTarget,
   shortenPathTail,
   tierLabelFor,
   wireRovingKeyboardNav,
@@ -35,7 +37,7 @@ import {
   CreateWorktreeModal,
   DispatchNoteModal,
   SpawnAgentModal,
-  confirmAction,
+  stopVaultSessionWithConfirmation,
 } from "./modals";
 
 export const VIEW_TYPE_HERDR_DASHBOARD = "herdr-view";
@@ -79,6 +81,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
     { el: HTMLElement; dotEl?: HTMLElement; subEl?: HTMLElement; focused: boolean }
   >();
   private renderedTabDots = new Map<DashboardTabId, HTMLElement>();
+  private renderedScope = "";
   private lastAgentsStructureKey = "";
   private rendering = false;
   private cachedCliChecks: Array<{ label: string; found: boolean; detail: string }> | null = null;
@@ -193,6 +196,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
     this.renderedTabDots.clear();
     this.statusLineEl = null;
     this.bodyHostEl = null;
+    this.renderedScope = "";
     this.lastAgentsStructureKey = "";
     this.contentEl.empty();
     return Promise.resolve();
@@ -309,8 +313,19 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
       }
 
       const state = this.coordinator.getState();
+      const scope = `${state.runtime}:${state.activeSessionName}`;
+      if (state.runtime === "hc" && this.activeTab === "doctor") {
+        this.activeTab = "agents";
+      }
+      const scopeChanged = Boolean(this.renderedScope && this.renderedScope !== scope);
+      if (scopeChanged) {
+        this.clearLiveTail();
+        this.selectedAgentKey = "";
+        savedFocus = null;
+      }
+      this.renderedScope = scope;
 
-      if (!state.serverRunning) {
+      if (!state.serverRunning || scopeChanged) {
         this.promptDrafts.clear();
         this.promptDraft = "";
         if (this.liveTailTarget) {
@@ -423,17 +438,18 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
     if (!snap) {
       return "";
     }
-    const activeWsId = resolveActiveWorkspaceId(snap, this.selectedWorkspaceId);
-    const activeTab = resolveActiveTabForWorkspace(snap, activeWsId);
-    const activeLayout = activeTab
+    const hc = state.runtime === "hc";
+    const activeWsId = hc ? "" : resolveActiveWorkspaceId(snap, this.selectedWorkspaceId);
+    const activeTab = hc ? null : resolveActiveTabForWorkspace(snap, activeWsId);
+    const activeLayout = hc ? null : activeTab
       ? snap.layouts.find((l) => l.tab_id === activeTab.tab_id)
       : snap.layouts[0];
 
     const blockedSig = snap.agents
       .filter((a) => a.agent_status === "blocked")
-      .map((a) => `${a.name || a.pane_id}:${resolveAgentDisplayLabel(a, snap.panes)}`)
+      .map((a) => `${resolveAgentTarget(a, state.runtime)}:${resolveAgentDisplayLabel(a, snap.panes)}`)
       .join(",");
-    const wsSig = snap.workspaces.map((w) => `${w.workspace_id}:${w.label || ""}`).join(",");
+    const wsSig = hc ? "" : snap.workspaces.map((w) => `${w.workspace_id}:${w.label || ""}`).join(",");
     const layoutSig = activeLayout
       ? activeLayout.panes
           .map(
@@ -444,19 +460,23 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
       : "";
     const agentSig = snap.agents
       .map((a) => {
-        const targetId = a.name || a.pane_id;
+        const targetId = resolveAgentTarget(a, state.runtime);
         const label = resolveAgentDisplayLabel(a, snap.panes);
         return `${targetId}:${a.pane_id}:${label}:${a.agent || ""}:${a.cwd || ""}:${this.sendingPromptTargets.has(targetId) ? "1" : "0"}`;
       })
       .join(";");
-    const wtSig = state.worktrees
+    const wtSig = hc ? "" : state.worktrees
       .map(
         (wt) =>
           `${wt.path}:${wt.branch || wt.label || ""}:${wt.open_workspace_id || wt.workspace_id || ""}`
       )
       .join(";");
+    const terminalsSig = hc
+      ? listNonAgentTerminals(snap).map((t) => `${t.pane_id}:${t.label || ""}:${t.cwd || ""}`).join(";")
+      : "";
 
     return [
+      state.runtime,
       state.activeSessionName,
       state.protocolWarning || "",
       state.bridgeRunning ? "1" : "0",
@@ -469,6 +489,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
       this.liveTailTarget,
       String(this.liveTailText.length),
       wtSig,
+      terminalsSig,
     ].join("|");
   }
 
@@ -491,7 +512,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
     }
 
     for (const agent of agents) {
-      const targetId = agent.name || agent.pane_id;
+      const targetId = resolveAgentTarget(agent, state.runtime);
       const paneMeta = snap.panes.find((p) => p.pane_id === agent.pane_id);
       const pill = this.renderedAgentPills.get(targetId);
       if (pill) {
@@ -579,7 +600,9 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
       attr: {
         type: "button",
         "data-herdr-focus-id": "crown-spawn",
-        ...(state.binaryPath ? {} : { title: "Install Herdr to spawn agents" }),
+        ...(state.binaryPath ? {} : {
+          title: state.runtime === "hc" ? "herdr-core executable not detected" : "Install Herdr to spawn agents",
+        }),
       },
     });
     spawnBtn.disabled = !state.binaryPath;
@@ -603,11 +626,6 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
   }
 
   private openHeaderMenu(ev: MouseEvent, state: CoordinatorState): void {
-    const snap = state.serverRunning ? state.snapshot : null;
-    const activeWsId = resolveActiveWorkspaceId(snap, this.selectedWorkspaceId);
-    const activeWs = snap?.workspaces.find((w) => w.workspace_id === activeWsId);
-    const activeTab = resolveActiveTabForWorkspace(snap, activeWsId);
-
     const menu = new Menu();
 
     menu.addItem((item) =>
@@ -635,12 +653,71 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
 
     menu.addSeparator();
 
+    if (state.runtime !== "hc") {
+      this.appendLegacyWorkspaceActions(menu, state);
+    }
+
+    menu.addItem((item) =>
+      item
+        .setTitle("Copy active note context pack")
+        .setIcon("copy")
+        .onClick(() => {
+          void this.coordinator
+            .buildActiveNoteContextPack({ includeBacklinks: true })
+            .then((pack) => {
+              void navigator.clipboard.writeText(pack.payload).catch((err: unknown) => {
+                console.warn("[herdr-obs] Clipboard write failed:", err);
+              });
+              new Notice(`Copied context pack for '${pack.title}'.`);
+            })
+            .catch((err: unknown) => {
+              new Notice(err instanceof Error ? err.message : String(err));
+            });
+        })
+    );
+
+    menu.addSeparator();
+
+    if (state.serverRunning) {
+      menu.addItem((item) => {
+        item
+          .setTitle(state.runtime === "hc" ? "Stop vault terminals" : "Stop session")
+          .setIcon("square")
+          .onClick(() => {
+            void stopVaultSessionWithConfirmation(this.app, this.coordinator).catch((err: unknown) => {
+              new Notice(`Failed to stop session: ${err instanceof Error ? err.message : String(err)}`);
+            });
+          });
+        const warnItem = item as unknown as { setWarning?: (isWarning: boolean) => unknown };
+        warnItem.setWarning?.(true);
+      });
+    } else if (state.binaryPath) {
+      menu.addItem((item) =>
+        item
+          .setTitle(state.runtime === "hc" ? "Connect to herdr-core" : "Start session")
+          .setIcon("play")
+          .onClick(() => {
+            void this.handleStartSession();
+          })
+      );
+    }
+
+    this.showMenuAtEvent(menu, ev);
+  }
+
+  private appendLegacyWorkspaceActions(menu: Menu, state: CoordinatorState): void {
+    const snap = state.serverRunning ? state.snapshot : null;
+    const activeWsId = resolveActiveWorkspaceId(snap, this.selectedWorkspaceId);
+    const activeWs = snap?.workspaces.find((w) => w.workspace_id === activeWsId);
+    const activeTab = resolveActiveTabForWorkspace(snap, activeWsId);
+
     menu.addItem((item) =>
       item
         .setTitle("New vault workspace")
         .setIcon("folder-plus")
         .setDisabled(!state.serverRunning)
         .onClick(() => {
+          if (this.coordinator.isHcRuntime()) return;
           void this.coordinator.createVaultWorkspace().catch((err: unknown) => {
             new Notice(err instanceof Error ? err.message : String(err));
           });
@@ -653,7 +730,9 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
         .setIcon("git-branch")
         .setDisabled(!state.serverRunning)
         .onClick(() => {
-          new CreateWorktreeModal(this.app, this.coordinator).open();
+          if (!this.coordinator.isHcRuntime()) {
+            new CreateWorktreeModal(this.app, this.coordinator).open();
+          }
         })
     );
 
@@ -663,7 +742,9 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
         .setIcon("layout")
         .setDisabled(!state.serverRunning)
         .onClick(() => {
-          void applyLayoutFromActiveNote(this.app, this.coordinator, activeWsId || undefined);
+          if (!this.coordinator.isHcRuntime()) {
+            void applyLayoutFromActiveNote(this.app, this.coordinator, activeWsId || undefined);
+          }
         })
     );
 
@@ -673,7 +754,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
         .setIcon("save")
         .setDisabled(!state.serverRunning || !activeTab)
         .onClick(() => {
-          if (activeTab) {
+          if (activeTab && !this.coordinator.isHcRuntime()) {
             void saveTabLayoutToNote(
               this.app,
               this.coordinator,
@@ -706,51 +787,6 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
           void this.clearWorkspaceTuiFilter();
         })
     );
-
-    menu.addItem((item) =>
-      item
-        .setTitle("Copy active note context pack")
-        .setIcon("copy")
-        .onClick(() => {
-          void this.coordinator
-            .buildActiveNoteContextPack({ includeBacklinks: true })
-            .then((pack) => {
-              void navigator.clipboard.writeText(pack.payload).catch((err: unknown) => {
-                console.warn("[herdr-obs] Clipboard write failed:", err);
-              });
-              new Notice(`Copied context pack for '${pack.title}'.`);
-            })
-            .catch((err: unknown) => {
-              new Notice(err instanceof Error ? err.message : String(err));
-            });
-        })
-    );
-
-    menu.addSeparator();
-
-    if (state.serverRunning) {
-      menu.addItem((item) => {
-        item
-          .setTitle("Stop session")
-          .setIcon("square")
-          .onClick(() => {
-            void this.confirmAndStopSession(state.activeSessionName);
-          });
-        const warnItem = item as unknown as { setWarning?: (isWarning: boolean) => unknown };
-        warnItem.setWarning?.(true);
-      });
-    } else if (state.binaryPath) {
-      menu.addItem((item) =>
-        item
-          .setTitle("Start session")
-          .setIcon("play")
-          .onClick(() => {
-            void this.handleStartSession();
-          })
-      );
-    }
-
-    this.showMenuAtEvent(menu, ev);
   }
 
   private renderStatusLine(parent: HTMLElement, state: CoordinatorState): void {
@@ -768,7 +804,8 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
 
     const version =
       state.snapshot?.version || state.statusPayload?.client?.version || "not detected";
-    const tooltip = `Session: ${state.activeSessionName} | Herdr ${version}`;
+    const hc = state.runtime === "hc";
+    const tooltip = `Session: ${state.activeSessionName} | ${hc ? "herdr-core" : "Herdr"} ${version}`;
 
     line.empty();
     line.setAttr("title", tooltip);
@@ -784,6 +821,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
     });
 
     const parts: string[] = [state.serverRunning ? "Live" : "Offline"];
+    if (hc) parts.unshift(`herdr-core · ${state.activeSessionName}`);
     if (state.serverRunning) {
       const noun = agents.length === 1 ? "agent" : "agents";
       const breakdown: string[] = [];
@@ -821,7 +859,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
     for (const agent of blockedAgents) {
       const displayName = resolveAgentDisplayLabel(agent, state.snapshot.panes);
       const paneMeta = state.snapshot.panes.find((p) => p.pane_id === agent.pane_id);
-      const targetId = agent.name || agent.pane_id;
+      const targetId = resolveAgentTarget(agent, state.runtime);
       const row = banner.createDiv({ cls: "herdr-blocked-bar" });
       const head = row.createDiv({ cls: "herdr-blocked-head" });
       head.createSpan({
@@ -896,6 +934,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
 
     const buttons: HTMLButtonElement[] = [];
     for (const item of tabs) {
+      if (item.id === "doctor" && state.runtime === "hc") continue;
       const isActive = this.activeTab === item.id;
       const btn = nav.createEl("button", {
         text: item.label,
@@ -976,18 +1015,20 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
         })
     );
 
-    menu.addSeparator();
-    this.appendPaneSplitMenuItems(menu, agent.pane_id);
-    menu.addSeparator();
+    if (this.coordinator.getState().runtime !== "hc") {
+      menu.addSeparator();
+      this.appendPaneSplitMenuItems(menu, agent.pane_id);
+      menu.addSeparator();
 
-    menu.addItem((item) =>
-      item
-        .setTitle("Why this status?")
-        .setIcon("help-circle")
-        .onClick(() => {
-          void this.loadAgentExplain(targetId);
-        })
-    );
+      menu.addItem((item) =>
+        item
+          .setTitle("Why this status?")
+          .setIcon("help-circle")
+          .onClick(() => {
+            void this.loadAgentExplain(targetId);
+          })
+      );
+    }
 
     this.showMenuAtEvent(menu, ev);
   }
@@ -998,6 +1039,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
     agent: AgentInfo | undefined,
     sessionName: string
   ): void {
+    if (this.coordinator.isHcRuntime()) return;
     if (agent) {
       this.openAgentMenu(ev, agent, agent.name || agent.pane_id, sessionName);
       return;
@@ -1037,6 +1079,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
         .setTitle("Split right")
         .setIcon("columns-2")
         .onClick(() => {
+          if (this.coordinator.isHcRuntime()) return;
           void this.coordinator.socket
             .splitPane({
               targetPaneId: paneId,
@@ -1056,6 +1099,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
         .setTitle("Split down")
         .setIcon("rows-2")
         .onClick(() => {
+          if (this.coordinator.isHcRuntime()) return;
           void this.coordinator.socket
             .splitPane({
               targetPaneId: paneId,
@@ -1075,6 +1119,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
         .setTitle("Zoom")
         .setIcon("maximize-2")
         .onClick(() => {
+          if (this.coordinator.isHcRuntime()) return;
           void this.coordinator.socket
             .zoomPane(paneId, "toggle")
             .then(() => this.coordinator.refreshAll(false))
@@ -1174,38 +1219,20 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
   }
 
   async handleStartSession(): Promise<void> {
+    const hc = this.coordinator.isHcRuntime();
     try {
       await this.coordinator.startVaultHerdrSession();
-      new Notice(`Started Herdr session '${this.coordinator.getActiveSessionName()}'.`);
+      const sessionName = this.coordinator.getActiveSessionName();
+      new Notice(hc
+        ? `herdr-core is ready for vault session '${sessionName}'.`
+        : `Started Herdr session '${sessionName}'.`);
     } catch (err) {
-      new Notice(`Failed to start session: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  private async confirmAndStopSession(sessionName: string): Promise<void> {
-    const confirmed = await confirmAction(this.app, {
-      title: `Stop session '${sessionName}'?`,
-      body: `All running agents and terminals in '${sessionName}' will stop immediately.`,
-      confirmText: "Stop session",
-      danger: true,
-    });
-    if (!confirmed) {
-      return;
-    }
-    await this.handleStopSession();
-  }
-
-  private async handleStopSession(): Promise<void> {
-    const sessionName = this.coordinator.getActiveSessionName();
-    try {
-      await this.coordinator.stopVaultHerdrSession();
-      new Notice(`Stopped Herdr session '${sessionName}'.`);
-    } catch (err) {
-      new Notice(`Failed to stop session: ${err instanceof Error ? err.message : String(err)}`);
+      new Notice(`Failed to ${hc ? "connect to herdr-core" : "start session"}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   private async loadAgentExplain(target: string): Promise<void> {
+    if (this.coordinator.isHcRuntime()) return;
     const gen = ++this.liveTailGen;
     try {
       const payload = await this.coordinator.socket.explainAgent(target);
@@ -1227,6 +1254,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
   }
 
   private async setWorkspaceTuiFilter(workspaceId: string): Promise<void> {
+    if (this.coordinator.isHcRuntime()) return;
     try {
       await this.coordinator.socket.setAgentView({
         source: "user:obsidian-herdr",
@@ -1244,6 +1272,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
   }
 
   private async clearWorkspaceTuiFilter(): Promise<void> {
+    if (this.coordinator.isHcRuntime()) return;
     try {
       await this.coordinator.socket.clearAgentView("user:obsidian-herdr");
       new Notice("Cleared Herdr TUI agent view filter.");
@@ -1254,7 +1283,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
 
   private async sendAgentQuickKeys(target: string, keys: string[]): Promise<void> {
     try {
-      await this.coordinator.socket.sendAgentKeys(target, keys);
+      await this.coordinator.sendAgentKeys(target, keys);
       await this.coordinator.refreshAll(false);
     } catch (err) {
       new Notice(`Key send failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -1263,7 +1292,7 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
 
   async promptSingleAgent(target: string, prompt: string): Promise<boolean> {
     try {
-      await this.coordinator.socket.promptAgent(target, prompt);
+      await this.coordinator.promptAgent(target, prompt);
       this.promptDrafts.delete(target);
       if (this.selectedAgentKey === target) {
         this.promptDraft = "";
@@ -1281,8 +1310,11 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
   async loadAgentTail(target: string): Promise<void> {
     const gen = ++this.liveTailGen;
     const nextLabel = `Output (${target})`;
+    const hc = this.coordinator.getState().runtime === "hc";
     try {
-      const text = await this.coordinator.socket.readAgent(target, "recent_unwrapped", 60);
+      const text = hc
+        ? await this.coordinator.readPane(target, "recent_unwrapped", 60)
+        : await this.coordinator.socket.readAgent(target, "recent_unwrapped", 60);
       if (gen !== this.liveTailGen) {
         return;
       }
@@ -1291,8 +1323,15 @@ export class HerdrDashboardView extends ItemView implements DashboardTabHost {
       this.liveTailAgentId = target;
       this.liveTailText = text;
       this.liveTailAutoScroll = true;
+      this.lastAgentsStructureKey = "";
       this.renderDashboard();
-    } catch {
+    } catch (err) {
+      if (hc) {
+        if (gen === this.liveTailGen) {
+          new Notice(`Could not read output: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return;
+      }
       try {
         const fallback = await this.coordinator.socket.readPane(
           target,

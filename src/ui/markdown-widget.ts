@@ -1,5 +1,6 @@
 import { MarkdownRenderChild, Notice } from "obsidian";
 import type { HerdrCoordinator } from "../services/herdr-coordinator";
+import { resolveScopedAgent } from "./dashboard/types";
 import { confirmAction } from "./modals";
 
 interface ParsedHerdrBlock {
@@ -45,7 +46,7 @@ export class HerdrCodeblockWidget extends MarkdownRenderChild {
   private readonly source: string;
   private readonly coordinator: HerdrCoordinator;
   private readonly openMissionControl: () => Promise<void>;
-  private readonly openTerminal: (sessionName?: string) => Promise<void>;
+  private readonly openTerminal: (sessionName?: string, agentTarget?: string) => Promise<void>;
   private readonly runInTerminal?: (
     commandText: string,
     sessionName?: string
@@ -57,7 +58,7 @@ export class HerdrCodeblockWidget extends MarkdownRenderChild {
     source: string;
     coordinator: HerdrCoordinator;
     openMissionControl: () => Promise<void>;
-    openTerminal: (sessionName?: string) => Promise<void>;
+    openTerminal: (sessionName?: string, agentTarget?: string) => Promise<void>;
     runInTerminal?: (commandText: string, sessionName?: string) => Promise<void>;
   }) {
     super(options.containerEl);
@@ -88,17 +89,22 @@ export class HerdrCodeblockWidget extends MarkdownRenderChild {
 
     const cfg = parseBlockConfig(this.source);
     const state = this.coordinator.getState();
+    const hc = state.runtime === "hc";
+    const matchesActiveSession = !cfg.session?.trim() || cfg.session.trim() === state.activeSessionName;
     const snap = state.snapshot;
-    const agents = snap?.agents ?? [];
+    const agents = hc && !matchesActiveSession ? [] : snap?.agents ?? [];
+    const nativeAgent = hc && cfg.agent ? resolveScopedAgent(agents, cfg.agent) : undefined;
+    const attachTarget = nativeAgent?.pane_id ??
+      (hc && cfg.agent && snap?.panes.some((pane) => pane.pane_id === cfg.agent) ? cfg.agent : undefined);
 
     const header = el.createDiv({ cls: "herdr-card-header" });
     header.createSpan({
       cls: "herdr-card-title",
-      text: cfg.title || `Herdr runtime (${cfg.session || state.activeSessionName})`,
+      text: cfg.title || `${hc ? "herdr-core" : "Herdr"} runtime (${cfg.session || state.activeSessionName})`,
     });
     header.createSpan({
       cls: `herdr-status-pill ${state.serverRunning ? "herdr-status-working" : "herdr-status-idle"}`,
-      text: state.serverRunning
+      text: hc && !matchesActiveSession ? "Outside vault session" : state.serverRunning
         ? `${agents.length} ${agents.length === 1 ? "agent" : "agents"} live`
         : state.usingOfflinePreview
           ? "Preview"
@@ -126,15 +132,32 @@ export class HerdrCodeblockWidget extends MarkdownRenderChild {
       });
     }
 
+    if (hc && !matchesActiveSession) {
+      el.createDiv({
+        cls: "herdr-muted-copy",
+        text: "herdr-core actions are limited to this vault's configured session.",
+      });
+    } else if (hc && cfg.command) {
+      el.createDiv({
+        cls: "herdr-muted-copy",
+        text: "Running commands from a note requires legacy Herdr.",
+      });
+    }
+
     const actions = el.createDiv({ cls: "herdr-action-row" });
 
-    const termBtn = actions.createEl("button", {
-      text: "Open terminal",
-      cls: "mod-cta herdr-btn-compact",
-    });
-    termBtn.addEventListener("click", () => {
-      void this.openTerminal(cfg.session);
-    });
+    if (!hc || matchesActiveSession) {
+      const termBtn = actions.createEl("button", {
+        text: hc && cfg.agent ? "Attach in terminal" : "Open terminal",
+        cls: "mod-cta herdr-btn-compact",
+      });
+      termBtn.disabled = hc && Boolean(cfg.agent) && !attachTarget;
+      termBtn.addEventListener("click", () => {
+        void this.openTerminal(hc ? cfg.session?.trim() : cfg.session, attachTarget).catch((err: unknown) => {
+          new Notice(err instanceof Error ? err.message : String(err));
+        });
+      });
+    }
 
     const dashBtn = actions.createEl("button", {
       text: "Mission Control",
@@ -144,13 +167,13 @@ export class HerdrCodeblockWidget extends MarkdownRenderChild {
       void this.openMissionControl();
     });
 
-    if (cfg.prompt && cfg.agent) {
+    if (cfg.prompt && cfg.agent && (!hc || matchesActiveSession)) {
       const runBtn = actions.createEl("button", {
         text: `Prompt ${cfg.agent}`,
         cls: "herdr-btn-compact",
         attr: { type: "button" },
       });
-      runBtn.disabled = !state.serverRunning;
+      runBtn.disabled = !state.serverRunning || (hc && !nativeAgent);
       runBtn.addEventListener("click", () => {
         const agentName = cfg.agent as string;
         const promptText = cfg.prompt as string;
@@ -163,7 +186,11 @@ export class HerdrCodeblockWidget extends MarkdownRenderChild {
             if (!ok) {
               return;
             }
-            return this.coordinator.socket.promptAgent(agentName, promptText).then(() => {
+            const current = this.coordinator.getState();
+            if (current.runtime !== state.runtime || (hc && current.activeSessionName !== state.activeSessionName)) {
+              throw new Error("The runtime or vault session changed. Review the target before sending.");
+            }
+            return this.coordinator.promptAgent(nativeAgent?.pane_id || agentName, promptText).then(() => {
               new Notice(`Sent playbook prompt to '${agentName}'.`);
             });
           })
@@ -173,7 +200,7 @@ export class HerdrCodeblockWidget extends MarkdownRenderChild {
       });
     }
 
-    if (cfg.command) {
+    if (cfg.command && !hc) {
       const cmdBtn = actions.createEl("button", {
         text: "Run command",
         cls: "herdr-btn-compact",
@@ -182,8 +209,6 @@ export class HerdrCodeblockWidget extends MarkdownRenderChild {
       cmdBtn.addEventListener("click", () => {
         const commandText = cfg.command as string;
         const targetSession = cfg.session?.trim() || state.activeSessionName;
-        const matchesActiveSession =
-          !cfg.session?.trim() || cfg.session.trim() === state.activeSessionName;
         const targetPaneId =
           matchesActiveSession && state.serverRunning && snap
             ? snap.focused_pane_id || snap.panes[0]?.pane_id
@@ -201,8 +226,11 @@ export class HerdrCodeblockWidget extends MarkdownRenderChild {
             if (!ok) {
               return;
             }
+            if (this.coordinator.isHcRuntime()) {
+              throw new Error("Running commands from a note requires legacy Herdr.");
+            }
             if (targetPaneId) {
-              return this.coordinator.socket
+              return this.coordinator
                 .sendPaneText(targetPaneId, `${commandText}\n`)
                 .then(() => {
                   new Notice(`Sent command to Herdr pane '${targetPaneId}'.`);

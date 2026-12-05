@@ -1,5 +1,6 @@
 import { BasesView, Notice, type QueryController, type TFile } from "obsidian";
 import type { HerdrCoordinator } from "../services/herdr-coordinator";
+import { resolveScopedAgent } from "./dashboard/types";
 
 export const VIEW_TYPE_HERDR_BASES = "herdr-agent-board";
 
@@ -52,7 +53,7 @@ export class HerdrBasesView extends BasesView {
     const agentPart = agents
       .map((a) => `${a.pane_id}:${a.name || ""}:${a.agent || ""}:${a.agent_status}`)
       .join("|");
-    return `${state.serverRunning ? "1" : "0"}|${agentPart}`;
+    return `${state.runtime}|${state.serverRunning ? "1" : "0"}|${agentPart}`;
   }
 
   onDataUpdated(): void {
@@ -147,13 +148,16 @@ export class HerdrBasesView extends BasesView {
           text: noteStatus,
         });
 
+        const hc = state.runtime === "hc";
         const matchedLive = assignedAgent
-          ? liveAgents.find(
-              (a) =>
-                a.name === assignedAgent ||
-                a.pane_id === assignedAgent ||
-                a.agent === assignedAgent
-            )
+          ? hc
+            ? resolveScopedAgent(liveAgents, assignedAgent)
+            : liveAgents.find(
+                (a) =>
+                  a.name === assignedAgent ||
+                  a.pane_id === assignedAgent ||
+                  a.agent === assignedAgent
+              )
           : undefined;
         if (matchedLive) {
           top.createSpan({
@@ -164,13 +168,15 @@ export class HerdrBasesView extends BasesView {
 
         card.createDiv({ cls: "herdr-muted-copy", text: file.path });
 
-        const targetAgent =
-          assignedAgent || liveAgents[0]?.name || liveAgents[0]?.pane_id || "";
+        const targetInfo = assignedAgent ? matchedLive : liveAgents[0];
+        const targetAgent = hc
+          ? targetInfo?.pane_id
+          : assignedAgent || liveAgents[0]?.name || liveAgents[0]?.pane_id;
 
         const row = card.createDiv({ cls: "herdr-action-row" });
         if (targetAgent) {
           const dispatchBtn = row.createEl("button", {
-            text: `Dispatch to ${targetAgent}`,
+            text: `Dispatch to ${(hc && targetInfo?.name) || targetAgent}`,
             cls: "mod-cta herdr-btn-compact",
             attr: { type: "button" },
           });
@@ -204,7 +210,7 @@ export class HerdrBasesView extends BasesView {
         "",
         clipped,
       ].join("\n");
-      await this.coordinator.socket.promptAgent(agentTarget, prompt);
+      await this.coordinator.promptAgent(agentTarget, prompt);
       new Notice(`Dispatched '${file.basename}' to Herdr agent '${agentTarget}'.`);
     } catch (err) {
       new Notice(`Dispatch failed: ${err instanceof Error ? err.message : String(err)}`);

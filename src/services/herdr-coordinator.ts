@@ -18,12 +18,14 @@ import { AgentCursorOverlay } from "../control/agent-cursor";
 import { getObsidianWebContents } from "../control/electron-host";
 import { UiControlService } from "../control/ui-control";
 import { deriveVaultSessionSlug } from "../domain/shell-quote";
+import { SUPPORTED_AGENT_RUNTIMES } from "../domain/types";
 import type {
   AgentInfo,
   AgentStatus,
   HerdrIntegrationRow,
   HerdrNamedSession,
   HerdrPluginSettings,
+  ReadSource,
   HerdrStatusPayload,
   InstalledHerdrPlugin,
   PaneInfo,
@@ -33,6 +35,7 @@ import type {
   WorktreeRecord,
 } from "../domain/types";
 import { HerdrCliClient } from "../herdr/cli-client";
+import { HcClient, hcAgentKind, hcLaunchedShell, resolveHcBinary, type HcTerminal } from "../herdr/hc-client";
 import { evaluateHerdrProtocol, HerdrSocketClient } from "../herdr/socket-client";
 import { resolveDefaultShell } from "../terminal/pty-host";
 import { ObsidianUiAdapter } from "./obsidian-ui-adapter";
@@ -44,7 +47,40 @@ export function formatSpawnAbortNotice(agentName: string, err: unknown): string 
   return `Cancelled waiting for '${agentName}'.`;
 }
 
+type TerminalLaunch = {
+  command: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string>;
+};
+
+function hcAgentStatus(terminal: HcTerminal): AgentStatus {
+  const status = terminal.status?.state;
+  return status === "idle" || status === "working" || status === "blocked" || status === "done"
+    ? status
+    : "unknown";
+}
+
+function hcAgent(terminal: HcTerminal, kind: string): AgentInfo {
+  const status = hcAgentStatus(terminal);
+  return {
+    pane_id: terminal.address,
+    name: terminal.name,
+    agent: kind,
+    agent_status: status,
+    cwd: terminal.cwd,
+    foreground_cwd: terminal.foreground?.cwd,
+    focused: false,
+    interactive_ready: status === "idle" || status === "done",
+    launch_pending: !terminal.status,
+    revision: terminal.status_ms ?? terminal.created_ms ?? 0,
+    state_change_seq: terminal.turn ?? 0,
+    terminal_title: terminal.title || terminal.status?.title,
+  };
+}
+
 export interface CoordinatorState {
+  runtime: "hc" | "herdr";
   binaryPath: string | null;
   activeSessionName: string;
   socketPath: string;
@@ -71,6 +107,9 @@ export class HerdrCoordinator {
   readonly vaultOps: VaultOpsService;
   readonly cli: HerdrCliClient;
   readonly socket: HerdrSocketClient;
+  private readonly hc = new HcClient();
+  private readonly hcShellStarts = new Map<string, Promise<HcTerminal>>();
+  private hcDiscovery: { configured: string; binary: string | null } | null = null;
 
   private getSettings: () => HerdrPluginSettings;
   private bridgeServer: VaultBridgeServer | null = null;
@@ -169,6 +208,7 @@ export class HerdrCoordinator {
 
     const initialSettings = this.getSettings();
     this.cli = new HerdrCliClient(initialSettings.herdrBinaryPath);
+    this.configureHc();
     const initialSocket = this.resolveTargetSocketPath();
     this.socket = new HerdrSocketClient(initialSocket);
 
@@ -201,6 +241,90 @@ export class HerdrCoordinator {
       return configured;
     }
     return deriveVaultSessionSlug(this.app.vault.getName());
+  }
+
+  isHcRuntime(): boolean {
+    return Boolean(this.hc?.binaryPath);
+  }
+
+  private configureHc(probeBinary = false): void {
+    const settings = this.getSettings();
+    const configured = settings.herdrBinaryPath.trim();
+    // Keep the established backend when the legacy CLI is installed and no override is set.
+    if (!configured && this.cli.getBinaryPath()) {
+      this.hcDiscovery = null;
+    } else if (probeBinary || this.hcDiscovery?.configured !== configured) {
+      this.hcDiscovery = { configured, binary: resolveHcBinary(configured) };
+    }
+    const binary = this.hcDiscovery?.binary ?? null;
+    if (Boolean(binary) !== this.isHcRuntime()) {
+      this.socket?.stopSubscription();
+      this.snapshot = null;
+      this.statusPayload = null;
+      this.socketReachable = false;
+      this.protocolWarning = null;
+      this.sessions = [];
+      this.integrations = [];
+      this.installedPlugins = [];
+      this.worktrees = [];
+      this.previousAgentStates.clear();
+      this.lastStatusProbeAt = 0;
+    }
+    this.hc.configure(binary, settings.customSocketPath.trim());
+  }
+
+  private hcVaultPath(): string {
+    const root = this.vaultOps.getVaultBasePath();
+    if (!root) throw new Error("Herdr Core needs a local vault folder.");
+    return root;
+  }
+
+  private async resolveHcTarget(target: string): Promise<HcTerminal> {
+    const binding = this.sessionBinding();
+    const terminals = await this.hc.list(this.hcVaultPath(), this.getActiveSessionName());
+    if (this.disposed || this.sessionBinding() !== binding) throw new Error("The Herdr Core runtime changed.");
+    const terminal = terminals.find((item) => item.address === target)
+      ?? terminals.find((item) => item.name === target);
+    if (!terminal) throw new Error(`No live terminal '${target}' in this vault.`);
+    return terminal;
+  }
+
+  async promptAgent(target: string, text: string): Promise<void> {
+    if (this.isHcRuntime()) {
+      const terminal = await this.resolveHcTarget(target);
+      if (!hcAgentKind(terminal)) {
+        throw new Error("Send prompts to an agent. Use Attach to interact with a shell terminal.");
+      }
+      await this.hc.send(terminal.address, text);
+    } else {
+      await this.socket.promptAgent(target, text);
+    }
+  }
+
+  async sendAgentKeys(target: string, keys: string[]): Promise<void> {
+    if (this.isHcRuntime()) {
+      const terminal = await this.resolveHcTarget(target);
+      await this.hc.keys(terminal.address, keys);
+    } else {
+      await this.socket.sendAgentKeys(target, keys);
+    }
+  }
+
+  async sendPaneText(target: string, text: string): Promise<void> {
+    if (this.isHcRuntime()) {
+      // The legacy caller appends Enter; terminal.send submits it itself.
+      await this.promptAgent(target, text.endsWith("\n") ? text.slice(0, -1) : text);
+    } else {
+      await this.socket.sendPaneText(target, text);
+    }
+  }
+
+  async readPane(target: string, source: ReadSource, lines: number): Promise<string> {
+    if (this.isHcRuntime()) {
+      const terminal = await this.resolveHcTarget(target);
+      return this.hc.read(terminal.address, source === "visible" ? 0 : lines);
+    }
+    return this.socket.readPane(target, source, lines);
   }
 
   resolveTargetSocketPath(): string {
@@ -460,6 +584,7 @@ export class HerdrCoordinator {
 
   getState(): CoordinatorState {
     const settings = this.getSettings();
+    const native = this.isHcRuntime();
     const serverRunning = Boolean(
       (this.statusPayload?.server?.running || this.socketReachable) && this.snapshot
     );
@@ -469,11 +594,12 @@ export class HerdrCoordinator {
     const effectiveSnapshot = serverRunning ? this.snapshot : null;
 
     return {
-      binaryPath: this.cli.getBinaryPath(),
+      runtime: native ? "hc" : "herdr",
+      binaryPath: native ? this.hc.binaryPath : this.cli.getBinaryPath(),
       activeSessionName: this.getActiveSessionName(),
-      socketPath: this.socket.getSocketPath(),
+      socketPath: native ? this.statusPayload?.server.socket || "" : this.socket.getSocketPath(),
       serverRunning,
-      socketSubscribed: this.socket.isSubscribed(),
+      socketSubscribed: !native && this.socket.isSubscribed(),
       usingOfflinePreview,
       snapshot: effectiveSnapshot,
       statusPayload: this.statusPayload,
@@ -548,6 +674,11 @@ export class HerdrCoordinator {
       const settings = this.getSettings();
       if (includeDiagnostics) {
         this.cli.invalidateBinaryCache();
+      }
+      this.configureHc(includeDiagnostics);
+      if (this.isHcRuntime()) {
+        await this.refreshHc();
+        return;
       }
       const sessionName = this.getActiveSessionName();
       const canSkipCliStatus =
@@ -657,6 +788,58 @@ export class HerdrCoordinator {
     }
   }
 
+  private async refreshHc(): Promise<void> {
+    const status = await this.hc.status();
+    const session = this.getActiveSessionName();
+    this.statusPayload = {
+      client: {
+        version: status.version, channel: null, protocol: status.generation,
+        binary: this.hc.binaryPath, session,
+      },
+      server: {
+        status: status.running ? "running" : "stopped", running: status.running,
+        version: status.running ? status.version : null, protocol: status.generation,
+        socket: status.socketPath, session, restart_needed: false,
+      },
+    };
+    if (!status.running) {
+      this.snapshot = null;
+      this.socketReachable = false;
+      this.previousAgentStates.clear();
+      this.cursorOverlay.reconcileLiveCallers([]);
+    } else {
+      const terminals = await this.hc.list(this.hcVaultPath(), session);
+      const panes: PaneInfo[] = [];
+      const agents: AgentInfo[] = [];
+      for (const terminal of terminals) {
+        const kind = hcAgentKind(terminal);
+        const agent = kind ? hcAgent(terminal, kind) : undefined;
+        if (agent) agents.push(agent);
+        panes.push({
+          pane_id: terminal.address,
+          label: terminal.name || terminal.title,
+          cwd: terminal.cwd,
+          foreground_cwd: terminal.foreground?.cwd,
+          focused: false,
+          agent: kind,
+          agent_status: agent?.agent_status ?? "unknown",
+          revision: agent?.revision ?? terminal.created_ms ?? 0,
+          terminal_title: terminal.title,
+        });
+      }
+      this.snapshot = {
+        version: status.version, protocol: status.generation,
+        focused_workspace_id: null, focused_tab_id: null, focused_pane_id: null,
+        workspaces: [], tabs: [], layouts: [], panes, agents,
+      };
+      this.socketReachable = true;
+      this.detectAgentStateTransitions(agents);
+      this.cursorOverlay.reconcileLiveCallers(panes.map((pane) => pane.pane_id));
+    }
+    this.consecutiveSnapshotFailures = 0;
+    this.lastError = this.bridgeLastError;
+  }
+
   private updateProtocolWarning(
     status: HerdrStatusPayload | null,
     snap: SessionSnapshot | null
@@ -691,6 +874,11 @@ export class HerdrCoordinator {
   private async doStartVaultHerdrSession(): Promise<void> {
     await this.ensureBridgeReady();
     const cwd = this.vaultOps.getVaultBasePath() || os.homedir();
+    if (this.isHcRuntime()) {
+      await this.hc.start();
+      await this.refreshAll(true);
+      return;
+    }
     const sessionName = this.getActiveSessionName();
     const status = await this.cli.ensureHeadlessServer({
       sessionName,
@@ -717,6 +905,20 @@ export class HerdrCoordinator {
   }
 
   async stopVaultHerdrSession(): Promise<void> {
+    if (this.isHcRuntime()) {
+      const root = this.hcVaultPath();
+      const binding = this.sessionBinding();
+      const session = this.getActiveSessionName();
+      const terminals = await this.hc.list(root, session);
+      if (this.disposed || this.sessionBinding() !== binding) throw new Error("The Herdr Core runtime changed.");
+      try {
+        await Promise.all(terminals.filter((term) => this.hc.owns(term, root, session))
+          .map((term) => this.hc.kill(term.address)));
+      } finally {
+        await this.refreshAll(false);
+      }
+      return;
+    }
     const sessionName = this.getActiveSessionName();
     let stopped = false;
     try {
@@ -737,6 +939,7 @@ export class HerdrCoordinator {
   }
 
   async createVaultWorkspace(label?: string): Promise<void> {
+    if (this.isHcRuntime()) throw new Error("Herdr Core terminals do not use legacy workspaces.");
     const cwd = this.vaultOps.getVaultBasePath() || os.homedir();
     await this.socket.createWorkspace({
       label: label || this.app.vault.getName(),
@@ -817,6 +1020,7 @@ export class HerdrCoordinator {
     signal?: AbortSignal;
   }): Promise<AgentInfo> {
     await this.ensureBridgeReady();
+    if (this.isHcRuntime()) return this.startHcAgent(options);
     if (this.sessionStartInFlight) {
       await this.sessionStartInFlight;
     } else if (!this.socketReachable && !this.socket.isSocketPresent()) {
@@ -976,6 +1180,60 @@ export class HerdrCoordinator {
 
     await this.refreshAll(false);
     return agent;
+  }
+
+  private async startHcAgent(options: {
+    agentName: string;
+    agentKind: string;
+    initialPrompt?: string;
+    attachVaultMcp?: boolean;
+    extraArgs?: string[];
+    signal?: AbortSignal;
+  }): Promise<AgentInfo> {
+    if (!SUPPORTED_AGENT_RUNTIMES.some(({ id }) => id === options.agentKind)) {
+      throw new Error(`Unsupported agent '${options.agentKind}'.`);
+    }
+    if (options.signal?.aborted) throw new Error("Agent launch was cancelled.");
+    const root = this.hcVaultPath();
+    const session = this.getActiveSessionName();
+    const bound = this.sessionBinding();
+    const kind = options.agentKind;
+    const argv = [
+      kind === "cursor" ? "cursor-agent" : kind,
+      ...(kind === "codex" ? ["--no-daemon"] : []),
+      ...this.buildAgentSpawnArgs(kind, options.attachVaultMcp !== false),
+      ...(options.extraArgs ?? []),
+    ];
+    const terminal = await this.hc.run({
+      vaultPath: root, sessionName: session, cwd: root, env: this.getBridgeEnv(),
+      name: options.agentName, agentKind: kind, argv,
+    });
+    await this.refreshAll(false);
+    const prompt = options.initialPrompt?.trim();
+    if (!prompt) return hcAgent(terminal, kind);
+
+    const fail = (reason: string) => new Error(
+      `Started '${options.agentName}' (${terminal.address}), but ${reason}. The initial prompt was not sent.`
+    );
+    const deadline = Date.now() + this.promptSettleTimeoutMs;
+    let now: HcTerminal | undefined = terminal;
+    do {
+      if (options.signal?.aborted) throw fail("the launch was cancelled");
+      if (this.disposed || this.sessionBinding() !== bound) throw fail("the runtime changed");
+      if (!now || now.state !== "live") throw fail("the terminal exited");
+      const status = now.status?.state;
+      if (status === "idle" || status === "done") {
+        // Core checks idle again at delivery and never sends into a blocked agent.
+        await this.hc.send(terminal.address, prompt, status === "idle" ? "idle" : undefined);
+        return hcAgent(now, kind);
+      }
+      if (status === "blocked") throw fail("the agent needs input; open its terminal to answer it");
+      if (status === "error") throw fail("the agent reported an error");
+      await this.waitPollDelay(this.promptSettlePollMs, options.signal);
+      if (options.signal?.aborted || this.disposed || this.sessionBinding() !== bound) continue;
+      now = (await this.hc.list(root, session)).find((item) => item.address === terminal.address);
+    } while (Date.now() < deadline);
+    throw fail("the agent did not report that it was ready; open its terminal to send it manually");
   }
 
   private isAgentSettledForPrompt(agent: AgentInfo): boolean {
@@ -1197,6 +1455,9 @@ export class HerdrCoordinator {
    */
   /** The session and socket an action is bound to; a change means another session. */
   private sessionBinding(): string {
+    if (this.isHcRuntime()) {
+      return JSON.stringify(["hc", this.hc.binaryPath, this.getSettings().customSocketPath, this.getActiveSessionName()]);
+    }
     return `${this.getActiveSessionName()}\u0000${this.socket.getSocketPath()}`;
   }
 
@@ -1335,26 +1596,64 @@ export class HerdrCoordinator {
     return removed;
   }
 
+  async resolveHcTerminalForProfile(
+    profile: TerminalProfile,
+    cwdOverride?: string
+  ): Promise<TerminalLaunch | null> {
+    if (!this.isHcRuntime() || profile.kind === "shell") return null;
+    if (profile.kind === "herdr-remote") {
+      throw new Error("Legacy remote terminal profiles cannot be opened with Herdr Core.");
+    }
+    const session = this.getActiveSessionName();
+    if (profile.sessionName?.trim() && profile.sessionName.trim() !== session) {
+      throw new Error(`Switch the Mission Control session to '${profile.sessionName.trim()}' before attaching.`);
+    }
+    const root = this.hcVaultPath();
+    const target = profile.agentTarget?.trim();
+    if (target) {
+      const terminal = await this.resolveHcTarget(target);
+      return { ...this.hc.attach(terminal.address), cwd: root };
+    }
+
+    const cwd = this.resolveProfileCwd(profile, cwdOverride);
+    const binding = this.sessionBinding();
+    const key = JSON.stringify([binding, cwd]);
+    let start = this.hcShellStarts.get(key);
+    if (!start) {
+      start = this.findOrStartHcShell(root, session, cwd, binding).finally(() => this.hcShellStarts.delete(key));
+      this.hcShellStarts.set(key, start);
+    }
+    const terminal = await start;
+    if (this.disposed || this.sessionBinding() !== binding) throw new Error("The Herdr Core runtime changed.");
+    return { ...this.hc.attach(terminal.address), cwd };
+  }
+
+  private async findOrStartHcShell(
+    root: string, session: string, cwd: string, binding: string
+  ): Promise<HcTerminal> {
+    const terminals = await this.hc.list(root, session);
+    if (this.disposed || this.sessionBinding() !== binding) throw new Error("The Herdr Core runtime changed.");
+    return terminals.find((term) =>
+      term.cwd === cwd && this.hc.owns(term, root, session) && hcLaunchedShell(term)
+    ) ?? await this.hc.run({ vaultPath: root, sessionName: session, cwd, env: this.getBridgeEnv() });
+  }
+
+  private resolveProfileCwd(profile: TerminalProfile, cwdOverride?: string): string {
+    if (cwdOverride?.trim()) return cwdOverride.trim();
+    const vaultRoot = this.vaultOps.getVaultBasePath() || os.homedir();
+    if (profile.cwdMode === "active-note-folder") {
+      const folder = this.app.workspace.getActiveFile()?.parent?.path;
+      if (folder) return path.join(vaultRoot, folder);
+    }
+    if (profile.cwdMode === "custom" && profile.customCwd?.trim()) return profile.customCwd.trim();
+    return vaultRoot;
+  }
+
   resolveSpawnCommandForProfile(
     profile: TerminalProfile,
     cwdOverride?: string
-  ): {
-    command: string;
-    args: string[];
-    cwd: string;
-    env: Record<string, string>;
-  } {
-    const vaultRoot = this.vaultOps.getVaultBasePath() || os.homedir();
-    const activeFile = this.app.workspace.getActiveFile();
-    let cwd = vaultRoot;
-
-    if (cwdOverride && cwdOverride.trim()) {
-      cwd = cwdOverride.trim();
-    } else if (profile.cwdMode === "active-note-folder" && activeFile?.parent?.path) {
-      cwd = path.join(vaultRoot, activeFile.parent.path);
-    } else if (profile.cwdMode === "custom" && profile.customCwd?.trim()) {
-      cwd = profile.customCwd.trim();
-    }
+  ): TerminalLaunch {
+    const cwd = this.resolveProfileCwd(profile, cwdOverride);
 
     const env = this.getBridgeEnv();
     const herdrBin = this.cli.getBinaryPath() || "herdr";
@@ -1417,6 +1716,7 @@ export class HerdrCoordinator {
     this.unsubSocketEvent?.();
     this.unsubSocketConn?.();
     this.socket.dispose();
+    this.hc.dispose();
     this.cursorOverlay.dispose();
     this.uiControl?.dispose();
     await this.stopVaultBridge();

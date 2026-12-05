@@ -12,6 +12,7 @@ const TEST_FILES = [
   "tests/html-drag.test.ts",
   "tests/nested-editors.test.ts",
   "tests/fix-coordinator.test.ts",
+  "tests/hc-client.test.ts",
   "tests/fix-vault.test.ts",
   "tests/security-hardening.test.ts",
   "tests/phase2-3-regressions.test.ts",

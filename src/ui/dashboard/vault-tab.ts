@@ -268,9 +268,11 @@ export function renderVaultTab(
   const kv = details.createDiv({ cls: "herdr-mc-kv" });
   addKvRow(kv, "Socket", state.bridgeSocketPath);
   addKvRow(kv, "CLI script", state.cliScriptPath);
-  addKvRow(kv, "Plugin manifest", state.herdrPluginManifestPath);
+  if (state.runtime !== "hc") {
+    addKvRow(kv, "Plugin manifest", state.herdrPluginManifestPath);
+  }
 
-  if (state.serverRunning) {
+  if (state.runtime !== "hc" && state.serverRunning) {
     const actions = details.createDiv({ cls: "herdr-action-row" });
     const isLinked = state.installedPlugins.some(
       (p) =>
@@ -284,6 +286,7 @@ export function renderVaultTab(
       attr: { type: "button" },
     });
     linkBtn.addEventListener("click", () => {
+      if (host.coordinator.isHcRuntime()) return;
       void (isLinked
         ? host.coordinator.unlinkObsidianHerdrPlugin()
         : host.coordinator.linkObsidianHerdrPlugin()

@@ -496,7 +496,9 @@ export class HerdrTerminalView extends ItemView {
 
     try {
       const profile = this.resolveSelectedProfile();
+      const native = this.coordinator.isHcRuntime();
       if (
+        !native &&
         (profile.kind === "herdr-vault" || profile.kind === "herdr-agent") &&
         !profile.sessionName?.trim() &&
         this.coordinator.cli.getBinaryPath() &&
@@ -516,15 +518,28 @@ export class HerdrTerminalView extends ItemView {
       if (launchId !== this.ptyLaunchSeq || !this.xtermMountEl) {
         return;
       }
+      if (native !== this.coordinator.isHcRuntime()) {
+        throw new Error("The Herdr runtime changed. Open the terminal again.");
+      }
 
-      const spawnSpec = this.coordinator.resolveSpawnCommandForProfile(
+      const nativeSpec = native
+        ? await this.coordinator.resolveHcTerminalForProfile(profile, this.cwdOverride || undefined)
+            .catch((err: unknown) => {
+              if (launchId === this.ptyLaunchSeq) {
+                new Notice(err instanceof Error ? err.message : String(err), 8000);
+              }
+              throw err;
+            })
+        : null;
+      if (launchId !== this.ptyLaunchSeq || !this.xtermMountEl) return;
+      const spawnSpec = nativeSpec ?? this.coordinator.resolveSpawnCommandForProfile(
         profile,
         this.cwdOverride || undefined
       );
       this.currentCwd = spawnSpec.cwd;
       this.updateHeaderCwd(spawnSpec.cwd);
 
-      if (shouldFallbackMissingHerdr(profile.kind, this.coordinator.cli.getBinaryPath())) {
+      if (!native && shouldFallbackMissingHerdr(profile.kind, this.coordinator.cli.getBinaryPath())) {
         this.terminal?.writeln(
           "\x1b[33m[Herdr binary not detected on PATH. Falling back to interactive shell with Vault Control Bridge enabled.]\x1b[0m"
         );

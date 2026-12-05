@@ -7,9 +7,11 @@ import type {
 import type { CoordinatorState } from "../../services/herdr-coordinator";
 import { DispatchNoteModal, confirmAction } from "../modals";
 import {
+  listNonAgentTerminals,
   resolveActiveTabForWorkspace,
   resolveActiveWorkspaceId,
   resolveAgentDisplayLabel,
+  resolveAgentTarget,
   shortenPathTail,
   type DashboardTabHost,
 } from "./types";
@@ -30,17 +32,20 @@ export function renderAgentsTab(
   parent: HTMLElement,
   state: CoordinatorState
 ): void {
+  const hc = state.runtime === "hc";
   if (!state.serverRunning || !state.snapshot) {
     const empty = parent.createDiv({ cls: "herdr-mc-empty herdr-mc-halftone-card" });
     empty.createEl("p", {
-      text: state.binaryPath
-        ? "No Herdr session is running for this vault."
-        : "Herdr was not found on PATH. Install Herdr from herdr.dev, or open a local terminal below.",
+      text: hc
+        ? state.lastError || "herdr-core is not connected."
+        : state.binaryPath
+          ? "No Herdr session is running for this vault."
+          : "Herdr was not found on PATH. Install Herdr from herdr.dev, or open a local terminal below.",
     });
     const row = empty.createDiv({ cls: "herdr-action-row" });
     if (state.binaryPath) {
       const startBtn = row.createEl("button", {
-        text: "Start session",
+        text: hc ? "Connect to herdr-core" : "Start session",
         cls: "mod-cta herdr-btn-compact",
         attr: { type: "button" },
       });
@@ -62,6 +67,46 @@ export function renderAgentsTab(
   }
 
   const snap = state.snapshot;
+  if (!hc) {
+    renderLegacyLayout(host, parent, state, snap);
+  }
+
+  const agents = snap.agents ?? [];
+  if (agents.length === 0) {
+    const empty = parent.createDiv({ cls: "herdr-mc-empty herdr-mc-halftone-card" });
+    empty.createEl("p", {
+      text: hc
+        ? "No coding agents are running in this vault session."
+        : "No coding agents are running in this session.",
+    });
+    const spawnBtn = empty.createEl("button", {
+      text: "Spawn agent",
+      cls: "mod-cta herdr-btn-compact",
+      attr: { type: "button" },
+    });
+    spawnBtn.addEventListener("click", () => {
+      host.openSpawnModal();
+    });
+  } else {
+    for (const agent of agents) {
+      renderAgentRow(host, parent, agent, state, snap);
+    }
+  }
+
+  renderLiveTailDrawer(host, parent);
+  if (hc) {
+    renderNativeTerminals(host, parent, state.activeSessionName, snap);
+  } else {
+    renderWorktreesSection(host, parent, state);
+  }
+}
+
+function renderLegacyLayout(
+  host: DashboardTabHost,
+  parent: HTMLElement,
+  state: CoordinatorState,
+  snap: SessionSnapshot
+): void {
   const activeWsId = resolveActiveWorkspaceId(snap, host.getSelectedWorkspaceId());
 
   if (snap.workspaces.length > 1) {
@@ -79,6 +124,7 @@ export function renderAgentsTab(
         },
       });
       chip.addEventListener("click", () => {
+        if (host.coordinator.isHcRuntime()) return;
         host.setSelectedWorkspaceId(ws.workspace_id);
         void host.coordinator.socket
           .focusWorkspace(ws.workspace_id)
@@ -97,27 +143,43 @@ export function renderAgentsTab(
   if (activeLayout && activeLayout.panes.length > 0) {
     renderSpatialLayoutBoard(host, parent, activeLayout, state, snap);
   }
+}
 
-  const agents = snap.agents ?? [];
-  if (agents.length === 0) {
-    const empty = parent.createDiv({ cls: "herdr-mc-empty herdr-mc-halftone-card" });
-    empty.createEl("p", { text: "No coding agents are running in this session." });
-    const spawnBtn = empty.createEl("button", {
-      text: "Spawn agent",
-      cls: "mod-cta herdr-btn-compact",
-      attr: { type: "button" },
+function renderNativeTerminals(
+  host: DashboardTabHost,
+  parent: HTMLElement,
+  sessionName: string,
+  snap: SessionSnapshot
+): void {
+  const terminals = listNonAgentTerminals(snap);
+  if (terminals.length === 0) return;
+
+  const section = parent.createDiv({ cls: "herdr-mc-section" });
+  section.createDiv({ cls: "herdr-mc-section-title", text: "Other vault terminals" });
+  for (const terminal of terminals) {
+    const label = terminal.label || terminal.pane_id;
+    const cwd = shortenPathTail(terminal.cwd, 52);
+    const row = section.createDiv({ cls: "herdr-mc-session-row" });
+    row.createSpan({ text: cwd ? `${label} · ${cwd}` : label });
+    const attach = row.createEl("button", {
+      text: "Attach",
+      cls: "herdr-btn-compact",
+      attr: {
+        "aria-label": `Attach ${label} in terminal`,
+        "data-herdr-focus-id": `terminal-attach:${terminal.pane_id}`,
+        type: "button",
+      },
     });
-    spawnBtn.addEventListener("click", () => {
-      host.openSpawnModal();
+    attach.addEventListener("click", () => {
+      void host.openTerminalLeaf({
+        agentTarget: terminal.pane_id,
+        sessionName,
+        split: true,
+      }).catch((err: unknown) => {
+        new Notice(err instanceof Error ? err.message : String(err));
+      });
     });
-  } else {
-    for (const agent of agents) {
-      renderAgentRow(host, parent, agent, state, snap);
-    }
   }
-
-  renderLiveTailDrawer(host, parent);
-  renderWorktreesSection(host, parent, state);
 }
 
 function renderSpatialLayoutBoard(
@@ -253,6 +315,7 @@ function renderSpatialLayoutBoard(
     });
     setIcon(zoomAction, "maximize-2");
     zoomAction.addEventListener("click", (ev: MouseEvent) => {
+      if (host.coordinator.isHcRuntime()) return;
       ev.stopPropagation();
       void host.coordinator.socket
         .zoomPane(lp.pane_id, "toggle")
@@ -265,6 +328,7 @@ function renderSpatialLayoutBoard(
     host.renderedLayoutPanes.set(lp.pane_id, { el: cell, dotEl, subEl, focused: lp.focused });
 
     selectBtn.addEventListener("click", () => {
+      if (host.coordinator.isHcRuntime()) return;
       host.setSelectedAgentKey(targetId);
       const card = host.renderedAgentRows.get(targetId);
       if (card) {
@@ -311,8 +375,9 @@ function renderAgentRow(
 ): void {
   const label = resolveAgentDisplayLabel(agent, snap.panes);
   const paneMeta = snap.panes.find((p) => p.pane_id === agent.pane_id);
-  const targetId = agent.name || agent.pane_id;
-  const tooltipParts = [`Pane: ${agent.pane_id}`, `Runtime: ${agent.agent || "shell"}`];
+  const targetId = resolveAgentTarget(agent, state.runtime);
+  const targetLabel = state.runtime === "hc" ? "Terminal" : "Pane";
+  const tooltipParts = [`${targetLabel}: ${agent.pane_id}`, `Runtime: ${agent.agent || "shell"}`];
   if (agent.cwd) {
     tooltipParts.push(`CWD: ${agent.cwd}`);
   }
@@ -595,6 +660,7 @@ function renderWorktreesSection(
         attr: { type: "button" },
       });
       openBtn.addEventListener("click", () => {
+        if (host.coordinator.isHcRuntime()) return;
         void host.coordinator.socket
           .openWorktree({
             path: wt.path,
@@ -621,7 +687,7 @@ function renderWorktreesSection(
           danger: true,
         })
           .then((confirmed) => {
-            if (!confirmed) {
+            if (!confirmed || host.coordinator.isHcRuntime()) {
               return;
             }
             return host.coordinator.socket

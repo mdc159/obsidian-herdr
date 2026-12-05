@@ -15,7 +15,7 @@ Run Claude Code, Codex, Hermes, Antigravity, OpenCode, Gemini and more than a do
 ## What you get
 
 - **Real terminals in Obsidian.** Split panes and tabs. Run any agent you like.
-- **Agents that keep running.** [Herdr](https://github.com/herdrdev/herdr) holds the session, so a reload does not stop them.
+- **Agents that keep running.** Herdr or herdr-core holds the terminal, so a reload does not stop the agent.
 - **Mission Control.** See which agent is working, blocked or done. Unblock one with a click.
 - **Safe note edits.** Agents edit notes through Obsidian itself, so links stay intact.
 - **Agents that can use Obsidian.** If you turn it on, agents take screenshots, click, type and press shortcuts in the Obsidian window, just like you.
@@ -25,7 +25,7 @@ Run Claude Code, Codex, Hermes, Antigravity, OpenCode, Gemini and more than a do
 
 Claude Code, Codex, Hermes Agent, Antigravity, Gemini, OpenCode, Cursor CLI, GitHub Copilot CLI, Amp, Factory Droid, Grok, Kimi CLI, Kiro CLI, Qwen Code, Devin, Cline, Kilo Code, Mastra Code, Qoder CLI, Pi, Oh My Pi and Maki.
 
-Pick any of them from **Spawn agent** in Mission Control. Run `herdr integration install <agent>` once so Herdr can show when it is working, blocked or done. Any other command line tool runs fine in the terminal too.
+Pick any of them from **Spawn agent** in Mission Control. With legacy Herdr, run `herdr integration install <agent>` once for agent status tracking. Any other command-line tool runs in the terminal too.
 
 ## Let agents use Obsidian
 
@@ -44,19 +44,29 @@ It is off by default. Typing that changes the open note is logged and can be und
 
 ## Install
 
-1. Install [Herdr](https://herdr.dev) (0.8 or newer).
+1. Install [Herdr](https://herdr.dev) (0.8 or newer) or have the local `hc` (herdr-core) executable available.
 2. In Obsidian, open Settings, Community plugins, Browse, and search for **Herdr Mission Control**. Click Install, then Enable.
 
 Prefer to install by hand? Download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/AgriciDaniel/obsidian-herdr/releases/latest) into `<your vault>/.obsidian/plugins/herdr-obs/`, or add `AgriciDaniel/obsidian-herdr` in [BRAT](https://github.com/TfTHacker/obsidian42-brat) for early builds.
 
 Needs Obsidian desktop 1.14.4 or newer.
 
+### Using local herdr-core (`hc`)
+
+In the plugin settings, leave **Runtime executable** blank to auto-detect the runtime. If both binaries are installed, the plugin keeps using legacy Herdr unless you set **Runtime executable** to the full path to `hc`.
+
+Install herdr-core from the [official instructions](https://github.com/herdrdev/herdr-core#install). The same Obsidian plugin files work across desktop platforms; install the native core separately on each device. On Mac, the installer puts its CLI in `~/.local/bin`, and the embedded terminal requires Python 3. On Windows x64, use an ordinary PowerShell session (not Administrator); the installer defaults to `%LOCALAPPDATA%\Programs\herdr-core`. The official core installer does not support Windows ARM, and the plugin does not run on Obsidian mobile.
+
+Mission Control lists terminals for this vault folder and its configured **Vault session name**. Use **Spawn agent** or **Open terminal**, then attach to running terminals from Mission Control. You can send prompts or note context to agents and use the Vault Control Bridge as usual. **Stop vault terminals** stops only terminals that Mission Control started in that scope; it leaves the shared core and unrelated terminals running.
+
+Pane layouts, Git worktree workspaces, remote Herdr profiles, the legacy Doctor tab, native Herdr plugin linking and running commands from note code blocks require legacy Herdr.
+
 ## First run
 
-1. Click **Herdr** in the status bar to open Mission Control.
-2. Click **Start session**, then **Open terminal**.
+1. Click **Herdr** or **herdr-core** in the status bar to open Mission Control.
+2. With legacy Herdr, click **Start session**. With herdr-core, choose **Connect to herdr-core** if it is offline. Then click **Open terminal**.
 3. Start an agent: `claude`, `codex`, `hermes`, `agy`, `opencode` or any other.
-4. Ask it to work on a note. Every pane already has the `obs-herdr` tool, and `obs-herdr --skill` tells the agent how to use it.
+4. Ask it to work on a note. Terminals started by Mission Control have the `obs-herdr` tool when the Vault Control Bridge is enabled; `obs-herdr --skill` tells the agent how to use it.
 
 Want to look around first? Open the [`demo-vault`](demo-vault) folder as a vault and install the plugin there.
 
@@ -79,7 +89,7 @@ None. The plugin makes no internet requests. It talks to Herdr and to your agent
 
 ### Requires an external program
 
-It needs [Herdr](https://herdr.dev), which you install yourself. The plugin starts Herdr and your shell as local processes, which is why it is desktop only.
+It needs [Herdr](https://herdr.dev) or a local herdr-core installation, which you install yourself. The plugin uses local runtime and shell processes, which is why it is desktop only.
 
 It also uses programs most computers already have:
 
@@ -97,10 +107,10 @@ Tested on Linux with Herdr 0.8.2 and 0.9.5 and four agents running at once. UI c
 
 Good to know:
 
-- With the Flatpak build of Obsidian, the Herdr server runs inside Obsidian's sandbox. Reloading Obsidian keeps your agents, but quitting it stops them all. Herdr saves the layout, so panes come back on the next start; the agents inside them start fresh.
-- Update Herdr with `herdr update --handoff` from a terminal outside Obsidian, so running agents are handed over instead of stopped. The plugin is tested with Herdr protocol 20 and warns in Mission Control's Doctor tab if Herdr reports another protocol.
+- With legacy Herdr inside the Flatpak build of Obsidian, the Herdr server runs inside Obsidian's sandbox. Reloading Obsidian keeps your agents, but quitting it stops them all. Herdr saves the layout, so panes come back on the next start; the agents inside them start fresh.
+- Update legacy Herdr with `herdr update --handoff` from a terminal outside Obsidian, so running agents are handed over instead of stopped. The plugin is tested with Herdr protocol 20 and warns in Mission Control's Doctor tab if Herdr reports another protocol.
 - If system trash is not available (common in the Flatpak), deleting a note through the bridge falls back to Obsidian's own `.trash` folder in the vault, and says so.
-- The Herdr session is named after the vault folder (`vault-<folder name>`). Two vaults with the same folder name, such as a copy or a backup, share one session unless you set a different session name in the plugin settings.
+- The default session name comes from the vault folder (`vault-<folder name>`). Legacy Herdr shares a session between folders with the same name unless you set different session names. herdr-core also uses the vault folder path to keep those vaults separate.
 
 <details>
 <summary><b>For developers</b></summary>

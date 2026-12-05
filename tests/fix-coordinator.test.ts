@@ -248,6 +248,7 @@ describe("fix-coordinator: agyA review fixes (A1-A10)", () => {
       vaultOps: { getVaultBasePath: () => "/vault/a5" },
       cursorOverlay: { reconcileLiveCallers: () => undefined },
       getSettings: () => ({
+        herdrBinaryPath: "",
         defaultSessionName: "s",
         customSocketPath: "",
         autoConnectSocket: false,
@@ -256,6 +257,7 @@ describe("fix-coordinator: agyA review fixes (A1-A10)", () => {
         vaultBridgeEnabled: false,
         vaultPermissionMode: "off",
       }),
+      hc: { binaryPath: null, configure: () => undefined },
       cli: {
         getBinaryPath: () => "/usr/bin/herdr",
         getStatus: async () => statusToReturn,
@@ -560,6 +562,7 @@ describe("fix-coordinator: agyA review fixes (A1-A10)", () => {
       unsubSocketEvent: null,
       unsubSocketConn: null,
       socket: { dispose: () => order.push("socket.dispose") },
+      hc: { dispose: () => order.push("hc.dispose") },
       cursorOverlay: { dispose: () => order.push("cursorOverlay.dispose") },
       uiControl: { dispose: () => order.push("uiControl.dispose") },
       stopVaultBridge: async () => {
@@ -1259,5 +1262,68 @@ describe("fix-coordinator: agyA review fixes (A1-A10)", () => {
     assert.ok(menuTitles.includes("Open terminal"));
     assert.equal(stopCalls, 0);
     await view.onClose();
+  });
+});
+
+describe("native Herdr Core coordination", () => {
+  it("stops only Mission Control terminals, not other terminals in the vault", async () => {
+    const coord = Object.create(HerdrCoordinator.prototype) as HerdrCoordinator;
+    const stopped: string[] = [];
+    Object.assign(coord, {
+      vaultOps: { getVaultBasePath: () => "/vault" },
+      getActiveSessionName: () => "test",
+      getSettings: () => ({ customSocketPath: "" }),
+      refreshAll: async () => undefined,
+      hc: {
+        binaryPath: "/usr/bin/hc",
+        list: async () => [{ address: "t1" }, { address: "t2" }],
+        owns: (terminal: { address: string }) => terminal.address === "t2",
+        kill: async (address: string) => { stopped.push(address); },
+      },
+    });
+    await coord.stopVaultHerdrSession();
+    assert.deepEqual(stopped, ["t2"]);
+  });
+
+  it("refuses to submit note text into an ordinary shell terminal", async () => {
+    const coord = Object.create(HerdrCoordinator.prototype) as HerdrCoordinator;
+    const submitted: string[] = [];
+    Object.assign(coord, {
+      vaultOps: { getVaultBasePath: () => "/vault" },
+      getActiveSessionName: () => "test",
+      getSettings: () => ({ customSocketPath: "" }),
+      hc: {
+        binaryPath: "/usr/bin/hc",
+        list: async () => [{ address: "t1", argv: ["bash"], labels: {}, state: "live" }],
+        send: async (_target: string, text: string) => { submitted.push(text); },
+      },
+    });
+    await assert.rejects(coord.sendPaneText("t1", "# Note contents\n"), /Use Attach/);
+    assert.deepEqual(submitted, []);
+  });
+
+  it("does not submit the initial prompt as an answer to a blocking dialog", async () => {
+    const coord = Object.create(HerdrCoordinator.prototype) as HerdrCoordinator;
+    const sent: string[] = [];
+    Object.assign(coord, {
+      vaultOps: { getVaultBasePath: () => "/vault" },
+      getActiveSessionName: () => "test",
+      getSettings: () => ({ customSocketPath: "" }),
+      ensureBridgeReady: async () => undefined,
+      getBridgeEnv: () => ({}),
+      refreshAll: async () => undefined,
+      hc: {
+        binaryPath: "/usr/bin/hc",
+        run: async () => ({ address: "t1", state: "live", status: { state: "blocked" } }),
+        send: async (_target: string, text: string) => { sent.push(text); },
+      },
+    });
+    await assert.rejects(coord.splitAndStartAgent({
+      agentName: "reviewer",
+      agentKind: "codex",
+      direction: "right",
+      initialPrompt: "Review the active note",
+    }), /agent needs input.*initial prompt was not sent/);
+    assert.deepEqual(sent, []);
   });
 });

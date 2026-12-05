@@ -93,7 +93,8 @@ class BridgeRpcClientError extends Error {
 function callBridge(method, params = {}) {
   const { socketPath, token } = resolveConnection();
   const id = "cli_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
-  const caller = process.env.HERDR_PANE_ID ? "herdr:" + process.env.HERDR_PANE_ID : "obs-herdr-cli";
+  const terminalId = process.env.HERDR_PANE_ID || process.env.HC_TERMINAL_ID;
+  const caller = terminalId ? "herdr:" + terminalId : "obs-herdr-cli";
   const timeoutMs = resolveTimeoutMs(method, params);
   return new Promise((resolve, reject) => {
     let pending = Buffer.alloc(0);

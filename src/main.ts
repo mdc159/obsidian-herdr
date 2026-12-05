@@ -24,6 +24,7 @@ import {
   SelectProfileModal,
   SpawnAgentModal,
   confirmAction,
+  stopVaultSessionWithConfirmation,
 } from "./ui/modals";
 import { HerdrSettingTab, type HerdrSettingsHost } from "./ui/settings-tab";
 import {
@@ -82,14 +83,20 @@ export default class HerdrPlugin extends Plugin implements HerdrSettingsHost {
         source,
         coordinator: this.coordinator,
         openMissionControl: () => this.activateMissionControl(),
-        openTerminal: (sessionName) =>
-          this.activateTerminalView({ sessionName, split: true }),
+        openTerminal: (sessionName, agentTarget) =>
+          this.activateTerminalView({ sessionName, agentTarget, split: true }),
         runInTerminal: async (commandText, sessionName) => {
+          if (this.coordinator.isHcRuntime()) {
+            throw new Error("Running note commands is only supported with legacy Herdr.");
+          }
           await this.activateTerminalView({
             profileId: "shell-vault",
             sessionName,
             split: true,
           });
+          if (this.coordinator.isHcRuntime()) {
+            throw new Error("Running note commands is only supported with legacy Herdr.");
+          }
           const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_HERDR_TERMINAL);
           const activeLeaf = leaves[leaves.length - 1];
           if (activeLeaf?.view instanceof HerdrTerminalView) {
@@ -129,9 +136,8 @@ export default class HerdrPlugin extends Plugin implements HerdrSettingsHost {
           confirmText: "Open terminal",
         }).then((confirmed) => {
           if (!confirmed) return;
-          void this.activateTerminalView({
-            sessionName,
-            agentTarget,
+          void this.activateTerminalView({ sessionName, agentTarget }).catch((err: unknown) => {
+            new Notice(err instanceof Error ? err.message : String(err));
           });
         });
         return;
@@ -156,6 +162,7 @@ export default class HerdrPlugin extends Plugin implements HerdrSettingsHost {
             const state = this.coordinator.getState();
             return JSON.stringify(
               {
+                runtime: state.runtime,
                 session: state.activeSessionName,
                 serverRunning: state.serverRunning,
                 agents: state.snapshot?.agents.length ?? 0,
@@ -256,6 +263,13 @@ export default class HerdrPlugin extends Plugin implements HerdrSettingsHost {
     cwdOverride?: string;
     split?: boolean;
   }): Promise<void> {
+    if (
+      this.coordinator.isHcRuntime() &&
+      options?.sessionName &&
+      options.sessionName !== this.coordinator.getActiveSessionName()
+    ) {
+      throw new Error("herdr-core can only open terminals in this vault's configured session.");
+    }
     const { workspace } = this.app;
     const hasCustomTarget = Boolean(
       options?.profileId ||
@@ -326,8 +340,12 @@ export default class HerdrPlugin extends Plugin implements HerdrSettingsHost {
       id: "open-terminal-profile",
       name: "Open terminal with profile",
       callback: () => {
-        const profiles: TerminalProfile[] =
-          this.settings.profiles.length > 0 ? this.settings.profiles : DEFAULT_PROFILES;
+        const configured = this.settings.profiles.length > 0 ? this.settings.profiles : DEFAULT_PROFILES;
+        let profiles: TerminalProfile[] = configured;
+        if (this.coordinator.isHcRuntime()) {
+          profiles = configured.filter((profile) => profile.kind !== "herdr-remote");
+          if (profiles.length === 0) profiles = DEFAULT_PROFILES;
+        }
         new SelectProfileModal(this.app, profiles, (chosen) => {
           void this.activateTerminalView({ profileId: chosen.id, split: false });
         }).open();
@@ -336,13 +354,16 @@ export default class HerdrPlugin extends Plugin implements HerdrSettingsHost {
 
     this.addCommand({
       id: "start-persistent-session",
-      name: "Start persistent session for this vault",
+      name: "Start vault runtime",
       callback: () => {
+        const hc = this.coordinator.isHcRuntime();
         void this.coordinator
           .startVaultHerdrSession()
           .then(() => {
             new Notice(
-              `Started Herdr session '${this.coordinator.getActiveSessionName()}'.`
+              hc
+                ? `herdr-core is ready for vault session '${this.coordinator.getActiveSessionName()}'.`
+                : `Started Herdr session '${this.coordinator.getActiveSessionName()}'.`
             );
           })
           .catch((err: unknown) => {
@@ -353,32 +374,17 @@ export default class HerdrPlugin extends Plugin implements HerdrSettingsHost {
 
     this.addCommand({
       id: "stop-persistent-session",
-      name: "Stop persistent session for this vault",
+      name: "Stop vault session terminals",
       callback: () => {
-        const sessionName = this.coordinator.getActiveSessionName();
-        void confirmAction(this.app, {
-          title: `Stop session '${sessionName}'?`,
-          body: `All running agents and terminals in '${sessionName}' will stop immediately.`,
-          confirmText: "Stop session",
-          danger: true,
-        })
-          .then((confirmed) => {
-            if (!confirmed) {
-              return;
-            }
-            return this.coordinator.stopVaultHerdrSession().then(() => {
-              new Notice(`Stopped Herdr session '${sessionName}'.`);
-            });
-          })
-          .catch((err: unknown) => {
-            new Notice(err instanceof Error ? err.message : String(err));
-          });
+        void stopVaultSessionWithConfirmation(this.app, this.coordinator).catch((err: unknown) => {
+          new Notice(err instanceof Error ? err.message : String(err));
+        });
       },
     });
 
     this.addCommand({
       id: "spawn-coding-agent",
-      name: "Spawn coding agent in split pane",
+      name: "Spawn coding agent",
       callback: () => {
         new SpawnAgentModal(
           this.app,
@@ -399,8 +405,12 @@ export default class HerdrPlugin extends Plugin implements HerdrSettingsHost {
     this.addCommand({
       id: "create-git-worktree",
       name: "Create Git worktree workspace",
-      callback: () => {
-        new CreateWorktreeModal(this.app, this.coordinator).open();
+      checkCallback: (checking) => {
+        if (this.coordinator.isHcRuntime()) return false;
+        if (!checking) {
+          new CreateWorktreeModal(this.app, this.coordinator).open();
+        }
+        return true;
       },
     });
 
@@ -500,9 +510,10 @@ export default class HerdrPlugin extends Plugin implements HerdrSettingsHost {
     }
     const state = this.coordinator.getState();
     const bridgeLabel = state.bridgeRunning ? this.settings.vaultPermissionMode : "off";
+    const runtimeLabel = state.runtime === "hc" ? "herdr-core" : "Herdr";
 
     if (!state.serverRunning) {
-      this.statusBarEl.setText(`Herdr: idle | Bridge: ${bridgeLabel}`);
+      this.statusBarEl.setText(`${runtimeLabel}: idle | Bridge: ${bridgeLabel}`);
       this.statusBarEl.toggleClass("is-blocked", false);
       return;
     }
@@ -519,7 +530,7 @@ export default class HerdrPlugin extends Plugin implements HerdrSettingsHost {
           ? `${working} working, ${done} done`
           : `${agents.length} ${agents.length === 1 ? "agent" : "agents"}`;
 
-    this.statusBarEl.setText(`Herdr: ${summary} | Bridge: ${bridgeLabel}`);
+    this.statusBarEl.setText(`${runtimeLabel}: ${summary} | Bridge: ${bridgeLabel}`);
     this.statusBarEl.toggleClass("is-blocked", blocked > 0);
   }
 }

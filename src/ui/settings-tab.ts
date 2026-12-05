@@ -8,10 +8,12 @@ import {
   SUPPORTED_AGENT_RUNTIMES,
   type HerdrPluginSettings,
 } from "../domain/types";
+import type { HerdrCoordinator } from "../services/herdr-coordinator";
 import { EditProfileModal } from "./modals";
 
 export interface HerdrSettingsHost {
   settings: HerdrPluginSettings;
+  coordinator: HerdrCoordinator;
   saveAndApplySettings(patch?: Partial<HerdrPluginSettings>): Promise<void>;
 }
 
@@ -42,6 +44,7 @@ export class HerdrSettingTab extends PluginSettingTab {
     const patch: Partial<HerdrPluginSettings> = {
       [key]: value,
     };
+    const wasHc = key === "herdrBinaryPath" ? this.host.coordinator.isHcRuntime() : null;
     let needsFullUpdate = false;
 
     if (key === "vaultPermissionMode") {
@@ -59,7 +62,7 @@ export class HerdrSettingTab extends PluginSettingTab {
 
     await this.host.saveAndApplySettings(patch);
 
-    if (needsFullUpdate) {
+    if (needsFullUpdate || (wasHc !== null && wasHc !== this.host.coordinator.isHcRuntime())) {
       this.update();
     } else if (key === "allowUiControl") {
       const refreshable = this as unknown as { refreshDomState?: () => void };
@@ -72,8 +75,12 @@ export class HerdrSettingTab extends PluginSettingTab {
   }
 
   override getSettingDefinitions(): SettingDefinitionItem[] {
+    const hc = this.host.coordinator.isHcRuntime();
+    const profiles = hc
+      ? this.host.settings.profiles.filter((profile) => profile.kind !== "herdr-remote")
+      : this.host.settings.profiles;
     const profileOptions: Record<string, string> = {};
-    for (const profile of this.host.settings.profiles) {
+    for (const profile of profiles) {
       profileOptions[profile.id] = profile.name;
     }
 
@@ -85,11 +92,11 @@ export class HerdrSettingTab extends PluginSettingTab {
     return [
       {
         type: "group",
-        heading: "Daemon and sessions",
+        heading: "Runtime and vault session",
         items: [
           {
-            name: "Binary path",
-            desc: "Leave blank to auto-detect the executable in standard bin directories.",
+            name: "Runtime executable",
+            desc: "Leave blank to auto-detect legacy Herdr first, then herdr-core (hc), or enter a full executable path to choose a runtime.",
             control: {
               type: "text",
               key: "herdrBinaryPath",
@@ -97,8 +104,10 @@ export class HerdrSettingTab extends PluginSettingTab {
             },
           },
           {
-            name: "Default persistent session",
-            desc: "Leave blank to derive a deterministic session name from this vault.",
+            name: "Vault session name",
+            desc: hc
+              ? "Limits herdr-core terminals to this session and vault folder. Leave blank for a name derived from this vault."
+              : "Leave blank to derive a deterministic session name from this vault.",
             control: {
               type: "text",
               key: "defaultSessionName",
@@ -107,16 +116,19 @@ export class HerdrSettingTab extends PluginSettingTab {
           },
           {
             name: "Custom socket path",
-            desc: "Optional local Unix socket or named pipe path override.",
+            desc: hc
+              ? "Optional local herdr-core socket path override."
+              : "Optional local Unix socket or named pipe path override.",
             control: {
               type: "text",
               key: "customSocketPath",
-              placeholder: "Default session socket",
+              placeholder: hc ? "Default herdr-core socket" : "Default session socket",
             },
           },
           {
             name: "Subscribe to live socket events",
             desc: "Maintain a push event subscription when a daemon is running.",
+            visible: !hc,
             control: {
               type: "toggle",
               key: "autoConnectSocket",
@@ -125,6 +137,7 @@ export class HerdrSettingTab extends PluginSettingTab {
           {
             name: "Report active vault and note metadata",
             desc: "Publish the active vault and open note name to the focused workspace sidebar.",
+            visible: !hc,
             control: {
               type: "toggle",
               key: "autoReportVaultMetadata",
@@ -133,6 +146,7 @@ export class HerdrSettingTab extends PluginSettingTab {
           {
             name: "Show offline preview when daemon is stopped",
             desc: "Display a labeled sample topology in Mission Control until a session starts.",
+            visible: !hc,
             control: {
               type: "toggle",
               key: "showOfflinePreviewWhenStopped",
@@ -214,30 +228,36 @@ export class HerdrSettingTab extends PluginSettingTab {
               void this.host.saveAndApplySettings({ profiles: next }).then(() => {
                 this.update();
               });
-            }).open();
+            }, hc).open();
           },
         },
         onReorder: (oldIndex, newIndex) => {
           const next = [...this.host.settings.profiles];
-          const [moved] = next.splice(oldIndex, 1);
+          const from = next.findIndex((profile) => profile.id === profiles[oldIndex]?.id);
+          const to = next.findIndex((profile) => profile.id === profiles[newIndex]?.id);
+          if (from < 0 || to < 0) return;
+          const [moved] = next.splice(from, 1);
           if (!moved) {
             return;
           }
-          next.splice(newIndex, 0, moved);
+          next.splice(to, 0, moved);
           void this.host.saveAndApplySettings({ profiles: next }).then(() => {
             this.update();
           });
         },
         onDelete: (index) => {
-          if (this.host.settings.profiles.length <= 1) {
+          if (profiles.length <= 1) {
             new Notice("At least one terminal profile must remain.");
             return;
           }
           const next = [...this.host.settings.profiles];
-          const [removed] = next.splice(index, 1);
+          const removeId = profiles[index]?.id;
+          const removeIndex = next.findIndex((profile) => profile.id === removeId);
+          if (removeIndex < 0) return;
+          const [removed] = next.splice(removeIndex, 1);
           const nextDefault =
             removed && this.host.settings.defaultProfileId === removed.id
-              ? next[0].id
+              ? profiles.find((profile) => profile.id !== removeId)?.id
               : this.host.settings.defaultProfileId;
           void this.host
             .saveAndApplySettings({
@@ -248,7 +268,7 @@ export class HerdrSettingTab extends PluginSettingTab {
               this.update();
             });
         },
-        items: this.host.settings.profiles.map((profile) => ({
+        items: profiles.map((profile) => ({
           name: profile.name,
           desc: `Mode: ${profile.kind} (${profile.cwdMode})`,
           render: (setting) => {
@@ -269,7 +289,7 @@ export class HerdrSettingTab extends PluginSettingTab {
                       .then(() => {
                         this.update();
                       });
-                  }).open();
+                  }, hc).open();
                 })
               );
           },
@@ -281,7 +301,7 @@ export class HerdrSettingTab extends PluginSettingTab {
         items: [
           {
             name: "Enable vault access for agents",
-            desc: "Let Herdr panes and coding agents access this vault through obs-herdr.",
+            desc: "Let terminals and coding agents access this vault through obs-herdr.",
             control: {
               type: "toggle",
               key: "vaultBridgeEnabled",

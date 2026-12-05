@@ -164,6 +164,28 @@ export function resolveAgentDisplayLabel(agent: AgentInfo, panes: PaneInfo[]): s
   return agent.name || agent.display_agent || agent.agent || agent.pane_id;
 }
 
+export function resolveAgentTarget(agent: AgentInfo, runtime: CoordinatorState["runtime"]): string {
+  return runtime === "hc" ? agent.pane_id : agent.name || agent.pane_id;
+}
+
+export function resolveScopedAgent(agents: AgentInfo[], target: string): AgentInfo | undefined {
+  let match: AgentInfo | undefined;
+  let ambiguous = false;
+  for (const agent of agents) {
+    if (agent.pane_id === target) return agent;
+    if (agent.name === target) {
+      ambiguous ||= Boolean(match);
+      match = agent;
+    }
+  }
+  return ambiguous ? undefined : match;
+}
+
+export function listNonAgentTerminals(snapshot: SessionSnapshot): PaneInfo[] {
+  const agentIds = new Set(snapshot.agents.map((agent) => agent.pane_id));
+  return snapshot.panes.filter((pane) => !agentIds.has(pane.pane_id));
+}
+
 export function shortenPathTail(rawPath: string | null | undefined, maxLen = 42): string {
   if (!rawPath) {
     return "";

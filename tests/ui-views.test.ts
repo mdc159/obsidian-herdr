@@ -22,6 +22,7 @@ import {
 
 function makeLiveState(over?: Partial<CoordinatorState>): CoordinatorState {
   return {
+    runtime: "herdr",
     binaryPath: "/usr/bin/herdr",
     activeSessionName: "vault-test",
     socketPath: "/tmp/herdr.sock",
@@ -173,6 +174,7 @@ describe("UI Views & Phase 5/6 Interactive Halftone Mission Control", () => {
 
     const coord = {
       getState: () => state,
+      isHcRuntime: () => state.runtime === "hc",
       onChange: (cb: () => void) => {
         listeners.add(cb);
         return () => listeners.delete(cb);
@@ -300,6 +302,109 @@ describe("UI Views & Phase 5/6 Interactive Halftone Mission Control", () => {
     await view.onClose();
   });
 
+  it("routes same-name herdr-core agents by terminal address and exposes only vault-scoped stop", async () => {
+    resetObsidianUiMocks();
+    const state = makeLiveState({ runtime: "hc", binaryPath: "/usr/bin/hc" });
+    const snap = state.snapshot!;
+    snap.agents[0] = { ...snap.agents[0], name: "codex", pane_id: "term:first" };
+    snap.agents[1] = { ...snap.agents[1], name: "codex", pane_id: "term:second" };
+    snap.panes[0].pane_id = "term:first";
+    snap.panes[1].pane_id = "term:second";
+    snap.panes.push({ ...snap.panes[0], pane_id: "term:shell", label: "Vault shell" });
+
+    const attachments: string[] = [];
+    const prompts: Array<[string, string]> = [];
+    let stopped = 0;
+    const coord = {
+      getState: () => state,
+      isHcRuntime: () => true,
+      onChange: () => () => undefined,
+      refreshAll: async () => undefined,
+      promptAgent: async (target: string, prompt: string) => { prompts.push([target, prompt]); },
+      stopVaultHerdrSession: async () => { stopped += 1; },
+      vaultOps: { onAuditUpdated: () => () => undefined },
+    } as unknown as HerdrCoordinator;
+    const view = new HerdrDashboardView({
+      leaf: { app: {} } as WorkspaceLeaf,
+      coordinator: coord,
+      getSettings: () => migrateSettings(null),
+      updateSettings: async () => undefined,
+      openTerminalLeaf: async (opts) => { attachments.push(opts?.agentTarget ?? ""); },
+    });
+    await view.onOpen();
+
+    const root = view.contentEl as unknown as FakeDomNode;
+    assert.deepEqual(
+      findAllNodes(root, (n) => n.classList.contains("herdr-mc-tab")).map((n) => n.textContent),
+      ["Agents", "Vault"]
+    );
+    assert.equal(findAllNodes(root, (n) => n.classList.contains("herdr-mc-layoutmap-pane")).length, 0);
+    findAllNodes(root, (n) => n.getAttr("aria-label") === "Attach Vault shell in terminal")[0].click();
+    assert.deepEqual(attachments, ["term:shell"]);
+
+    const input = findAllNodes(root, (n) => n.getAttr("data-agent-target") === "term:second")[0];
+    input.value = "Review the scoped note";
+    input.dispatchEvent({ type: "keydown", key: "Enter", preventDefault: () => undefined });
+    assert.deepEqual(prompts, [["term:second", "Review the scoped note"]]);
+
+    findAllNodes(root, (n) => n.getAttr("data-herdr-focus-id") === "crown-more")[0].click();
+    const menu = __mockMenus[0];
+    assert.deepEqual(menu.items.filter((item) => !item.sep).map((item) => item.title), [
+      "Open terminal", "Refresh", "Copy active note context pack", "Stop vault terminals",
+    ]);
+    menu.items.find((item) => item.title === "Stop vault terminals")?.onClick?.();
+    assert.equal(stopped, 0);
+    const modal = __mockModals[0];
+    assert.ok(findAllNodes(modal.contentEl, (n) => n.textContent.includes("shared herdr-core server")).length > 0);
+    findAllNodes(modal.contentEl, (n) => n.tagName === "BUTTON" && n.textContent === "Stop vault terminals")[0].click();
+    await Promise.resolve();
+    assert.equal(stopped, 1);
+    await view.onClose();
+  });
+
+  it("does not offer a herdr-core shell as a note dispatch target or substitute another agent", async () => {
+    const state = makeLiveState({ runtime: "hc" });
+    const snap = state.snapshot!;
+    snap.panes.push({ ...snap.panes[0], pane_id: "term:shell", label: "Vault shell" });
+    const sent: string[] = [];
+    const coord = {
+      getState: () => state,
+      isHcRuntime: () => true,
+      buildActiveNoteContextPack: async () => ({ title: "Spec", payload: "# Spec" }),
+      promptAgent: async (target: string) => { sent.push(target); },
+      sendPaneText: async (target: string) => { sent.push(target); },
+    } as unknown as HerdrCoordinator;
+    const modal = new DispatchNoteModal(
+      {
+        workspace: {
+          getActiveFile: () => new TFile("Spec.md", 42),
+          getActiveViewOfType: () => null,
+        },
+      } as unknown as App,
+      coord,
+      { defaultTarget: "term:shell" }
+    );
+    modal.open();
+    try {
+      const root = modal.contentEl as unknown as FakeDomNode;
+      const select = findAllNodes(root, (n) => n.tagName === "SELECT")[0];
+      const choices = findAllNodes(select, (n) => n.tagName === "OPTION").map((n) => n.getAttr("value"));
+      assert.deepEqual(choices.filter(Boolean), ["agent:w1:p1", "agent:w1:p2"]);
+      const send = findAllNodes(root, (n) => n.tagName === "BUTTON" && n.textContent === "Send context")[0];
+      send.click();
+      await Promise.resolve();
+      assert.deepEqual(sent, []);
+
+      select.value = "agent:w1:p2";
+      select.dispatchEvent({ type: "change" });
+      send.click();
+      await Promise.resolve();
+      assert.deepEqual(sent, ["w1:p2"]);
+    } finally {
+      modal.close();
+    }
+  });
+
   it("supports FuzzySuggestModal in SelectProfileModal, Mod+Enter and installed-first ordering in SpawnAgentModal, and direct confirmAction/HerdrSettingTab checks", async () => {
     resetObsidianUiMocks();
     const profiles: TerminalProfile[] = [
@@ -370,6 +475,7 @@ describe("UI Views & Phase 5/6 Interactive Halftone Mission Control", () => {
     const plugin = {
       manifest: { id: "herdr-obs", name: "Herdr Mission Control" },
       settings,
+      coordinator: { isHcRuntime: () => false },
       async saveAndApplySettings(patch: Partial<typeof settings>) {
         Object.assign(settings, patch);
       },

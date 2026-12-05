@@ -92,7 +92,8 @@ def resolve_timeout_ms(method, params):
 
 def call_bridge(method, params=None):
     sock_path, token = resolve_conn()
-    caller = f"herdr:{os.environ['HERDR_PANE_ID']}" if os.environ.get("HERDR_PANE_ID") else "obs-herdr-py"
+    terminal_id = os.environ.get("HERDR_PANE_ID") or os.environ.get("HC_TERMINAL_ID")
+    caller = f"herdr:{terminal_id}" if terminal_id else "obs-herdr-py"
     clean_params = {k: v for k, v in (params or {}).items() if v is not None}
     timeout_ms = resolve_timeout_ms(method, clean_params)
     req = {"id": f"py_{int(time.time()*1000)}_{random.randint(100000, 999999)}", "token": token, "method": method, "params": clean_params, "caller": caller}

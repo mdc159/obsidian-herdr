@@ -159,6 +159,31 @@ export function confirmAction(
   });
 }
 
+export async function stopVaultSessionWithConfirmation(app: App, coordinator: HerdrCoordinator): Promise<void> {
+  const { runtime, activeSessionName } = coordinator.getState();
+  const hc = runtime === "hc";
+  const confirmed = await confirmAction(app, hc ? {
+    title: `Stop vault terminals for '${activeSessionName}'?`,
+    body: "Only terminals and agents started by Mission Control for this vault session will stop. The shared herdr-core server and other terminals will keep running.",
+    confirmText: "Stop vault terminals",
+    danger: true,
+  } : {
+    title: `Stop session '${activeSessionName}'?`,
+    body: `All running agents and terminals in '${activeSessionName}' will stop immediately.`,
+    confirmText: "Stop session",
+    danger: true,
+  });
+  if (!confirmed) return;
+  const current = coordinator.getState();
+  if (current.runtime !== runtime || current.activeSessionName !== activeSessionName) {
+    throw new Error("The runtime or vault session changed. Review the current session before stopping it.");
+  }
+  await coordinator.stopVaultHerdrSession();
+  new Notice(hc
+    ? `Stopped Mission Control terminals for '${activeSessionName}'.`
+    : `Stopped Herdr session '${activeSessionName}'.`);
+}
+
 export class SpawnAgentModal extends Modal {
   private readonly coordinator: HerdrCoordinator;
   private readonly onSpawned?: () => void;
@@ -203,7 +228,11 @@ export class SpawnAgentModal extends Modal {
     contentEl.empty();
     contentEl.addClass("herdr-modal");
 
-    new Setting(contentEl).setName("Spawn coding agent in Herdr").setHeading();
+    const { runtime, integrations } = this.coordinator.getState();
+    const hc = runtime === "hc";
+    new Setting(contentEl)
+      .setName(hc ? "Spawn coding agent in herdr-core" : "Spawn coding agent in Herdr")
+      .setHeading();
 
     let nameInputEl: HTMLInputElement | null = null;
 
@@ -223,10 +252,7 @@ export class SpawnAgentModal extends Modal {
       .setDesc("Supported CLI agent installed on this machine.")
       .addDropdown((dd) => {
         const installedIds = new Set(
-          this.coordinator
-            .getState()
-            .integrations.filter((i) => i.installed)
-            .map((i) => i.target.toLowerCase())
+          integrations.filter((i) => i.installed).map((i) => i.target.toLowerCase())
         );
         const installedFirst = SUPPORTED_AGENT_RUNTIMES.filter((r) =>
           installedIds.has(r.id.toLowerCase())
@@ -255,18 +281,20 @@ export class SpawnAgentModal extends Modal {
         });
       });
 
-    new Setting(contentEl)
-      .setName("Split direction")
-      .setDesc("Split the active Herdr pane right or down.")
-      .addDropdown((dd) =>
-        dd
-          .addOption("right", "Split right")
-          .addOption("down", "Split down")
-          .setValue(this.direction)
-          .onChange((val) => {
-            this.direction = val === "down" ? "down" : "right";
-          })
-      );
+    if (!hc) {
+      new Setting(contentEl)
+        .setName("Split direction")
+        .setDesc("Split the active Herdr pane right or down.")
+        .addDropdown((dd) =>
+          dd
+            .addOption("right", "Split right")
+            .addOption("down", "Split down")
+            .setValue(this.direction)
+            .onChange((val) => {
+              this.direction = val === "down" ? "down" : "right";
+            })
+        );
+    }
 
     new Setting(contentEl)
       .setName("Attach live vault MCP tools")
@@ -282,7 +310,7 @@ export class SpawnAgentModal extends Modal {
     new Setting(contentEl)
       .setClass("herdr-modal-stacked-setting")
       .setName("Initial prompt (optional)")
-      .setDesc("Sent once Herdr confirms the agent is ready for interactive input.")
+      .setDesc("Sent once the terminal is ready for interactive input.")
       .addTextArea((area) => {
         area
           .setPlaceholder("Inspect the active note with obs-herdr and summarize open action items.")
@@ -340,7 +368,7 @@ export class SpawnAgentModal extends Modal {
         initialPrompt: this.initialPrompt,
         signal: controller.signal,
       });
-      new Notice(`Started Herdr agent '${this.agentName}' (${this.agentKind}).`);
+      new Notice(`Started agent '${this.agentName}' (${this.agentKind}).`);
       this.onSpawned?.();
       this.close();
     } catch (err) {
@@ -429,6 +457,10 @@ export class CreateWorktreeModal extends Modal {
   }
 
   private async submit(createBtnEl: HTMLButtonElement | null): Promise<void> {
+    if (this.coordinator.isHcRuntime()) {
+      new Notice("Git worktree workspaces require legacy Herdr.");
+      return;
+    }
     if (this.submitting) {
       return;
     }
@@ -474,6 +506,7 @@ export interface DispatchNoteModalOptions {
 export class DispatchNoteModal extends Modal {
   private readonly coordinator: HerdrCoordinator;
   private target = "";
+  private targetScope = "";
   private instruction = "Review this note context and apply requested updates via obs-herdr.";
   private selectionOnly = false;
   private includeBacklinks = true;
@@ -523,20 +556,22 @@ export class DispatchNoteModal extends Modal {
       text: contextSummary,
     });
 
-    const snap = this.coordinator.getState().snapshot;
-    const agents = snap?.agents ?? [];
-    const panes = snap?.panes ?? [];
+    const { runtime, activeSessionName, snapshot } = this.coordinator.getState();
+    this.targetScope = `${runtime}:${activeSessionName}`;
+    const hc = runtime === "hc";
+    const agents = snapshot?.agents ?? [];
+    const panes = hc ? [] : snapshot?.panes ?? [];
 
     new Setting(contentEl)
-      .setName("Target agent or pane")
-      .setDesc("Select a live Herdr agent handle or pane ID.")
+      .setName(hc ? "Target agent" : "Target agent or pane")
+      .setDesc(hc ? "Select a live agent in this vault session." : "Select a live Herdr agent handle or pane ID.")
       .addDropdown((dd) => {
         const optionKeys: string[] = [];
         for (const ag of agents) {
-          const id = ag.name || ag.pane_id;
+          const id = hc ? ag.pane_id : ag.name || ag.pane_id;
           const key = `agent:${id}`;
           const label = `${ag.display_agent || ag.name || ag.agent || ag.pane_id} (${ag.agent_status})`;
-          dd.addOption(key, `Agent: ${label}`);
+          dd.addOption(key, hc ? `Agent: ${label} · ${id}` : `Agent: ${label}`);
           optionKeys.push(key);
         }
         for (const p of panes) {
@@ -545,7 +580,7 @@ export class DispatchNoteModal extends Modal {
           optionKeys.push(key);
         }
         if (optionKeys.length === 0) {
-          dd.addOption("", "No active Herdr targets found");
+          dd.addOption("", hc ? "No live agents in this vault session" : "No active Herdr targets found");
           dd.setValue("");
           this.target = "";
         } else {
@@ -553,10 +588,10 @@ export class DispatchNoteModal extends Modal {
             this.target,
             this.target ? `agent:${this.target}` : "",
             this.target ? `pane:${this.target}` : "",
-            optionKeys[0],
           ].filter(Boolean);
           const initialKey =
-            candidates.find((key) => optionKeys.includes(key)) ?? optionKeys[0];
+            candidates.find((key) => optionKeys.includes(key)) ?? (hc && this.target ? "" : optionKeys[0]);
+          if (!initialKey) dd.addOption("", "Select an agent");
           dd.setValue(initialKey);
           this.target = initialKey;
         }
@@ -619,8 +654,11 @@ export class DispatchNoteModal extends Modal {
     if (this.submitting) {
       return;
     }
-    if (!this.target) {
-      new Notice("Start a Herdr session or select a target pane first.");
+    const target = this.target;
+    if (!target) {
+      new Notice(this.coordinator.isHcRuntime()
+        ? "Select a live agent in this vault session first."
+        : "Start a Herdr session or select a target pane first.");
       return;
     }
     this.submitting = true;
@@ -634,14 +672,21 @@ export class DispatchNoteModal extends Modal {
         includeBacklinks: this.includeBacklinks,
         customInstruction: this.instruction,
       });
+      const { runtime, activeSessionName } = this.coordinator.getState();
+      if (this.targetScope !== `${runtime}:${activeSessionName}`) {
+        throw new Error("The runtime or vault session changed. Reopen the dispatcher to select a target.");
+      }
 
-      if (this.target.startsWith("agent:")) {
-        const agentTarget = this.target.slice("agent:".length);
-        await this.coordinator.socket.promptAgent(agentTarget, pack.payload);
+      if (target.startsWith("agent:")) {
+        const agentTarget = target.slice("agent:".length);
+        await this.coordinator.promptAgent(agentTarget, pack.payload);
         new Notice(`Dispatched '${pack.title}' to Herdr agent '${agentTarget}'.`);
       } else {
-        const paneId = this.target.replace(/^pane:/, "");
-        await this.coordinator.socket.sendPaneText(paneId, pack.payload + "\n");
+        if (runtime === "hc") {
+          throw new Error("Note context can only be sent to an agent with herdr-core.");
+        }
+        const paneId = target.replace(/^pane:/, "");
+        await this.coordinator.sendPaneText(paneId, pack.payload + "\n");
         new Notice(`Sent '${pack.title}' to Herdr pane '${paneId}'.`);
       }
       this.close();
@@ -698,7 +743,8 @@ export class EditProfileModal extends Modal {
   constructor(
     app: App,
     initial: TerminalProfile | null,
-    onSave: (profile: TerminalProfile) => void
+    onSave: (profile: TerminalProfile) => void,
+    private readonly hc = false
   ) {
     super(app);
     this.isNew = !initial;
@@ -740,21 +786,23 @@ export class EditProfileModal extends Modal {
 
     new Setting(contentEl)
       .setName("Profile mode")
-      .setDesc(
-        "Choose whether this profile opens a Herdr session, attaches to an agent, connects over SSH, or launches a local shell."
+      .setDesc(this.hc
+        ? "Open a scoped herdr-core terminal, attach to an existing terminal, or launch a local shell."
+        : "Choose whether this profile opens a Herdr session, attaches to an agent, connects over SSH, or launches a local shell."
       )
-      .addDropdown((dd) =>
+      .addDropdown((dd) => {
         dd
-          .addOption("herdr-vault", "Herdr vault session")
-          .addOption("herdr-agent", "Herdr agent attach")
-          .addOption("herdr-remote", "Herdr remote SSH")
+          .addOption("herdr-vault", this.hc ? "herdr-core vault terminal" : "Herdr vault session")
+          .addOption("herdr-agent", this.hc ? "Attach to vault terminal" : "Herdr agent attach");
+        if (!this.hc) dd.addOption("herdr-remote", "Herdr remote SSH");
+        dd
           .addOption("shell", "Interactive shell")
           .setValue(this.draft.kind)
           .onChange((val) => {
             this.draft.kind = val as TerminalProfileKind;
             this.syncFieldVisibility();
-          })
-      );
+          });
+      });
 
     const sessionSetting = new Setting(contentEl)
       .setName("Session override")
@@ -770,11 +818,11 @@ export class EditProfileModal extends Modal {
     this.sessionFieldEl = sessionSetting.settingEl;
 
     const agentSetting = new Setting(contentEl)
-      .setName("Agent target")
-      .setDesc("Agent handle or pane ID to attach to.")
+      .setName(this.hc ? "Terminal target" : "Agent target")
+      .setDesc(this.hc ? "Terminal address or agent name in this vault session." : "Agent handle or pane ID to attach to.")
       .addText((text) =>
         text
-          .setPlaceholder("Enter agent handle")
+          .setPlaceholder(this.hc ? "Enter terminal address or agent name" : "Enter agent handle")
           .setValue(this.draft.agentTarget || "")
           .onChange((val) => {
             this.draft.agentTarget = val.trim() || undefined;
@@ -870,14 +918,14 @@ export class EditProfileModal extends Modal {
   }
 
   private syncFieldVisibility(): void {
-    this.sessionFieldEl?.toggleClass("herdr-is-hidden", this.draft.kind === "shell");
+    this.sessionFieldEl?.toggleClass("herdr-is-hidden", this.hc || this.draft.kind === "shell");
     this.agentTargetFieldEl?.toggleClass(
       "herdr-is-hidden",
       this.draft.kind !== "herdr-agent"
     );
     this.remoteTargetFieldEl?.toggleClass(
       "herdr-is-hidden",
-      this.draft.kind !== "herdr-remote"
+      this.hc || this.draft.kind !== "herdr-remote"
     );
     this.shellFieldsEl?.toggleClass("herdr-is-hidden", this.draft.kind !== "shell");
     this.customCwdFieldEl?.toggleClass(
@@ -893,7 +941,9 @@ export class EditProfileModal extends Modal {
       return;
     }
     if (this.draft.kind === "herdr-agent" && !this.draft.agentTarget?.trim()) {
-      new Notice("Enter an agent handle or pane ID for agent attach mode.");
+      new Notice(this.hc
+        ? "Enter a terminal address or agent name for attach mode."
+        : "Enter an agent handle or pane ID for agent attach mode.");
       return;
     }
     if (this.draft.kind === "herdr-remote" && !this.draft.remoteTarget?.trim()) {
