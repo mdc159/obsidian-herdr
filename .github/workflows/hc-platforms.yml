@@ -1,0 +1,96 @@
+name: Herdr Core platforms
+
+on:
+  push:
+    paths:
+      - '.github/workflows/hc-platforms.yml'
+      - 'src/herdr/hc-client.ts'
+      - 'src/terminal/**'
+      - 'tests/hc-platform.test.ts'
+      - 'scripts/run-tests.mjs'
+      - 'package-lock.json'
+  pull_request:
+    paths:
+      - '.github/workflows/hc-platforms.yml'
+      - 'src/herdr/hc-client.ts'
+      - 'src/terminal/**'
+      - 'tests/hc-platform.test.ts'
+      - 'scripts/run-tests.mjs'
+      - 'package-lock.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS Apple Silicon
+            runner: macos-15
+            archive: herdr-core-macos-aarch64.tar.gz
+            sha256: 42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09
+            binary: Herdr Core.app/Contents/MacOS/herdr-core
+          - platform: macOS Intel
+            runner: macos-15-intel
+            archive: herdr-core-macos-x86_64.tar.gz
+            sha256: e0fb56a1ed6209bfff082ad78344e2b5847fbe3122db55df355d5bbb4c2a8e33
+            binary: Herdr Core.app/Contents/MacOS/herdr-core
+          - platform: Windows x64
+            runner: windows-latest
+            archive: herdr-core-windows-x86_64.zip
+            sha256: 453e31fdb4827b087ae0e8e596e73882fe66be0d6c9e9d27afe4a90f8b31d723
+            binary: herdr-core.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build && npm run lint
+      - name: Fetch verified Herdr Core 0.1.23
+        shell: python
+        env:
+          HC_ARCHIVE: ${{ matrix.archive }}
+          HC_SHA256: ${{ matrix.sha256 }}
+          HC_BINARY: ${{ matrix.binary }}
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path, PurePosixPath
+          import tarfile
+          import urllib.request
+          import zipfile
+
+          root = Path(os.environ['RUNNER_TEMP']) / 'herdr-core-test'
+          root.mkdir()
+          archive = root / os.environ['HC_ARCHIVE']
+          url = 'https://releases.herdr.dev/core/0.1.23/' + archive.name
+          with urllib.request.urlopen(url, timeout=45) as source, archive.open('wb') as dest:
+              while chunk := source.read(65536):
+                  dest.write(chunk)
+          with archive.open('rb') as f:
+              digest = hashlib.file_digest(f, 'sha256').hexdigest()
+          if digest != os.environ['HC_SHA256']:
+              raise SystemExit(f'Unexpected checksum for {archive.name}')
+          if archive.suffix == '.zip':
+              with zipfile.ZipFile(archive) as f:
+                  f.extractall(root)
+          else:
+              with tarfile.open(archive) as f:
+                  f.extractall(root, filter='data')
+          binary = root.joinpath(*PurePosixPath(os.environ['HC_BINARY']).parts)
+          if not binary.is_file():
+              raise SystemExit(f'Herdr Core binary not found in {archive.name}')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+              env.write(f'OBS_HERDR_HC_TEST_BIN={binary}\n')
+      - run: npm test -- hc-platform hc-client fix-coordinator ui-views
